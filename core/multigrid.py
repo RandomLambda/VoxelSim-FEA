@@ -2,28 +2,25 @@
 """
 Geometric multigrid preconditioner for the voxel FEA.
 
-The conjugate-gradient solver in fea.py uses a Jacobi (diagonal) preconditioner,
-whose iteration count grows with grid size. This module provides a matrix-free
-geometric-multigrid V-cycle preconditioner instead: a hierarchy of 2x-coarser
-grids with weighted-Jacobi smoothing, trilinear prolongation/restriction and
-rediscretized coarse operators. CG preconditioned by one V-cycle converges in a
-near-constant number of iterations regardless of resolution.
+A matrix-free V-cycle over a hierarchy of 2x-coarser grids with weighted-
+Jacobi smoothing, trilinear prolongation/restriction and rediscretized
+coarse operators. CG preconditioned by one V-cycle needs a nearly constant
+number of iterations regardless of resolution, unlike the Jacobi
+preconditioner of ``fea.py``.
 
-Correctness note: the outer PCG always applies the TRUE fine operator for its
-matvec and residual, so the solution is exact regardless of preconditioner
-quality - multigrid only changes how many iterations are needed. If the
-hierarchy cannot be built (odd/small dims) it degrades to single-level
-Jacobi-PCG, identical to fea.solve.
+The outer PCG always applies the true fine operator for its matvec and
+residual, so the solution does not depend on preconditioner quality;
+multigrid only changes the iteration count.
 
-Works on the full regular grid (void elements carry e_min stiffness). Pure
-numpy, no external dependencies.
+Works on the full regular grid index space. Void elements carry zero
+stiffness, and grid nodes that touch no solid element are not DOFs, so the
+system is exactly the one of ``fea.VoxelFEA``'s Jacobi path. Odd grid
+dimensions are coarsened by rounding up; a coarse cell takes the mean
+stiffness of the fine cells it covers. The coarsest level is solved
+directly. Pure numpy (or CuPy).
 
-solve() includes a stall/divergence guard: geometric MG's coarse-grid
-correction can under-represent essential BCs that only constrain a small or
-thin contact patch (common for real bearings), which can stall or actively
-diverge this preconditioner. When that happens, the caller
-(fea.VoxelFEA._solve_multigrid) falls back to plain Jacobi-PCG instead of
-wasting the full iteration budget on a diverging result.
+``solve`` has a divergence/stagnation guard; when it triggers, the caller
+(``fea.VoxelFEA._solve_multigrid``) falls back to Jacobi-PCG.
 """
 
 import time
@@ -39,51 +36,44 @@ def _node_dims(nx, ny, nz):
     return (nx + 1, ny + 1, nz + 1)
 
 
-def _prolong_op(fine_dims, coarse_dims, xp=np):
-    """Trilinear prolongation: fine node <- 8 coarse nodes (idx, weights).
+def _prolong_axis(c, axis, n_fine, xp):
+    """Linear interpolation along one axis: coarse node j sits on fine node
+    2j, odd fine nodes take the mean of their two coarse neighbours."""
+    c = xp.moveaxis(c, axis, 0)
+    out = xp.zeros((n_fine, *c.shape[1:]))
+    n_even = (n_fine + 1) // 2
+    n_odd = n_fine // 2
+    out[0::2] = c[:n_even]
+    out[1::2] = 0.5 * (c[:n_odd] + c[1:n_odd + 1])
+    return xp.moveaxis(out, 0, axis)
 
-    Coarse node j sits on fine node 2j, so a fine node at integer index i
-    interpolates from the coarse lattice at i/2. Returns (idx[Nf,8] int,
-    w[Nf,8] float) with coarse node-ids (x fastest).
-    """
-    Lfx, Lfy, Lfz = fine_dims
-    Lcx, Lcy, Lcz = coarse_dims
-    Nf = Lfx * Lfy * Lfz
-    n = np.arange(Nf)
-    ix = n % Lfx
-    iy = (n // Lfx) % Lfy
-    iz = n // (Lfx * Lfy)
-    cc = np.stack([ix, iy, iz], axis=1) / 2.0          # coarse coords (float)
-    base = np.floor(cc).astype(np.int64)
-    fr = cc - base
 
-    idx = np.empty((Nf, 8), dtype=np.int64)
-    w = np.empty((Nf, 8), dtype=float)
-    corners = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0),
-               (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)]
-    for k, (ox, oy, oz) in enumerate(corners):
-        jx = np.clip(base[:, 0] + ox, 0, Lcx - 1)
-        jy = np.clip(base[:, 1] + oy, 0, Lcy - 1)
-        jz = np.clip(base[:, 2] + oz, 0, Lcz - 1)
-        wx = fr[:, 0] if ox else (1.0 - fr[:, 0])
-        wy = fr[:, 1] if oy else (1.0 - fr[:, 1])
-        wz = fr[:, 2] if oz else (1.0 - fr[:, 2])
-        idx[:, k] = jx + Lcx * (jy + Lcy * jz)
-        w[:, k] = wx * wy * wz
-    return xp.asarray(idx), xp.asarray(w)
+def _restrict_axis(f, axis, n_coarse, xp):
+    """Transpose of _prolong_axis."""
+    f = xp.moveaxis(f, axis, 0)
+    out = xp.zeros((n_coarse, *f.shape[1:]))
+    ev = f[0::2]
+    out[:ev.shape[0]] += ev
+    half = 0.5 * f[1::2]
+    m = half.shape[0]
+    out[:m] += half
+    out[1:m + 1] += half
+    return xp.moveaxis(out, 0, axis)
 
 
 class MGSolver:
     """Multigrid-preconditioned CG on the full voxel grid."""
 
-    # DomainGPUMatVecPool.smooth() (the ghost-ring, genuinely-parallel
-    # level-0 smoother) is mathematically correct but measured slower than
-    # single-device smoothing on real hardware. Left as a class-level switch
-    # so it's easy to flip to True when re-measuring on different hardware.
+    # Route level-0 smoothing through DomainGPUMatVecPool.smooth(). Correct, but
+    # slower than single-device smoothing in practice, so off by default.
     _TRY_POOLED_SMOOTH = False
 
+    # Coarsest level is solved directly (dense inverse) at or below this
+    # many DOFs; the hierarchy is built down to that size.
+    COARSE_DIRECT_MAX = 1500
+
     def __init__(self, nx, ny, nz, fixed_dofs, nu=0.3, xp=None,
-                 n_smooth=2, omega=0.6, min_elems=4, max_levels=6,
+                 n_smooth=2, omega=0.5, min_elems=4, max_levels=12,
                  compute_mode="AUTO", cpu_threads=0, verbose=False):
         self.nx, self.ny, self.nz = nx, ny, nz
         self.nelem = nx * ny * nz
@@ -123,13 +113,9 @@ class MGSolver:
             self.plan = compute_plan.choose(self.ndof, mode=compute_mode,
                                             cpu_threads=cpu_threads,
                                             verbose=verbose)
-            # self.xp is Cu-Py (single device 0, never pooled) for every
-            # plan, including multi_gpu/multi_cpu -- measured faster than
-            # numpy per call for this un-pooled local work. Only
-            # _apply_pooled (the outer CG matvec, ~1-2 calls/iteration) goes
-            # through the multi-device pool; local V-cycle smoothing (~5
-            # calls/iteration) always stays single-device, matching
-            # fea.VoxelFEA's own single-GPU path.
+            # self.xp is CuPy on device 0 (never pooled) for every plan, including
+            # multi_gpu/multi_cpu. Only _apply_pooled (the outer CG matvec) goes through
+            # the multi-device pool; V-cycle smoothing stays single-device.
             self.xp = self.plan.xp
         xp = self.xp
 
@@ -138,14 +124,16 @@ class MGSolver:
         self.diagKE = xp.asarray(np.diag(KE))
         self._KE_host = KE
 
-        # Build the grid hierarchy (each level 2x coarser) while dims stay even.
+        # Grid hierarchy: each level 2x coarser, odd dimensions rounded up,
+        # until the coarsest level is small enough for a direct solve.
         self.levels = []
         dims = [(nx, ny, nz)]
-        while (len(dims) < max_levels and dims[-1][0] % 2 == 0
-               and dims[-1][1] % 2 == 0 and dims[-1][2] % 2 == 0
-               and min(dims[-1]) // 2 >= min_elems // 2 and min(dims[-1]) >= 2):
+        while len(dims) < max_levels:
             cx, cy, cz = dims[-1]
-            dims.append((cx // 2, cy // 2, cz // 2))
+            if (3 * (cx + 1) * (cy + 1) * (cz + 1) <= self.COARSE_DIRECT_MAX
+                    or max(cx, cy, cz) <= 1):
+                break
+            dims.append(((cx + 1) // 2, (cy + 1) // 2, (cz + 1) // 2))
 
         for lx, ly, lz in dims:
             edof = xp.asarray(build_edof(lx, ly, lz))
@@ -160,13 +148,6 @@ class MGSolver:
             })
         for li, lv in enumerate(self.levels):
             lv['g'] = float(2 ** li)   # 3D element stiffness ~ h = 2^level
-
-        # Prolongation operators between consecutive levels (fine<-coarse).
-        self.prolong = []
-        for li in range(len(self.levels) - 1):
-            fdims = _node_dims(*self.levels[li]['dims'])
-            cdims = _node_dims(*self.levels[li + 1]['dims'])
-            self.prolong.append(_prolong_op(fdims, cdims, xp))
 
         self._build_free(fixed_dofs)
 
@@ -253,87 +234,131 @@ class MGSolver:
 
     # -- boundary conditions per level --------------------------------------
     def _build_free(self, fixed_dofs):
+        """Per-level BC masks ('free_bc'). A coarse node is fixed in a direction if ANY
+        fine node in its 3x3x3 neighbourhood is, so a support covering only an odd
+        node layer or a small patch does not vanish on the coarse grid. Fixing a bit
+        more on the coarse levels only weakens the coarse correction near supports;
+        the fine problem is untouched."""
         xp = self.xp
         free0 = np.ones(self.levels[0]['ndof'], dtype=bool)
         fd = np.asarray(fixed_dofs, dtype=np.int64)
         if fd.size:
             free0[fd] = False
-        self.levels[0]['free'] = xp.asarray(free0)
-        prev_free = free0
-        prev_dims = _node_dims(*self.levels[0]['dims'])
+        self.levels[0]['free_bc'] = free0
+        prev = free0
         for li in range(1, len(self.levels)):
+            Lfx, Lfy, Lfz = _node_dims(*self.levels[li - 1]['dims'])
             Lcx, Lcy, Lcz = _node_dims(*self.levels[li]['dims'])
-            Lfx, Lfy, Lfz = prev_dims
-            Nc = Lcx * Lcy * Lcz
-            n = np.arange(Nc)
-            jx = n % Lcx
-            jy = (n // Lcx) % Lcy
-            jz = n // (Lcx * Lcy)
-            fid = (2 * jx) + Lfx * ((2 * jy) + Lfy * (2 * jz))  # collocated fine node
-            free = np.ones(3 * Nc, dtype=bool)
-            for c in range(3):
-                free[3 * n + c] = prev_free[3 * fid + c]
-            self.levels[li]['free'] = xp.asarray(free)
-            prev_free = free
-            prev_dims = (Lcx, Lcy, Lcz)
+            fixed_f = (~prev).reshape(Lfz, Lfy, Lfx, 3)       # node id x fastest
+            fixed_c = np.zeros((Lcz, Lcy, Lcx, 3), dtype=bool)
+            jz = np.arange(Lcz)[:, None, None]
+            jy = np.arange(Lcy)[None, :, None]
+            jx = np.arange(Lcx)[None, None, :]
+            for dz in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        iz, iy, ix = 2 * jz + dz, 2 * jy + dy, 2 * jx + dx
+                        ok = ((iz >= 0) & (iz < Lfz) & (iy >= 0) & (iy < Lfy)
+                              & (ix >= 0) & (ix < Lfx))
+                        izc = np.clip(iz, 0, Lfz - 1)
+                        iyc = np.clip(iy, 0, Lfy - 1)
+                        ixc = np.clip(ix, 0, Lfx - 1)
+                        fixed_c |= fixed_f[izc, iyc, ixc] & ok[..., None]
+            free = ~fixed_c.reshape(-1)
+            self.levels[li]['free_bc'] = free
+            prev = free
+        for lv in self.levels:
+            lv['free'] = xp.asarray(lv['free_bc'])
 
     # -- density: average down + per-level diagonal -------------------------
     def set_density(self, Evec_full):
+        """Per-level stiffness, diagonal, free mask and coarse solve.
+
+        Coarse cell stiffness = mean over the fine cells it covers (cells
+        outside the fine grid, from rounding odd dimensions up, are not
+        counted). Elements with zero stiffness are skipped in every operator
+        application; nodes without any stiffness are not degrees of freedom.
+        """
         xp = self.xp
         E = xp.asarray(np.asarray(Evec_full, dtype=float))
+        last = len(self.levels) - 1
         for li, lv in enumerate(self.levels):
             lx, ly, lz = lv['dims']
             if li > 0:
                 pe = self.levels[li - 1]['Evec']           # finer Evec (z-fastest)
                 plx, ply, plz = self.levels[li - 1]['dims']
                 pe3 = pe.reshape(plx, ply, plz)
-                E = pe3.reshape(lx, 2, ly, 2, lz, 2).mean(axis=(1, 3, 5)).ravel()
+                tot = xp.zeros((2 * lx, 2 * ly, 2 * lz))
+                cnt = xp.zeros((2 * lx, 2 * ly, 2 * lz))
+                tot[:plx, :ply, :plz] = pe3
+                cnt[:plx, :ply, :plz] = 1.0
+                E = (tot.reshape(lx, 2, ly, 2, lz, 2).sum(axis=(1, 3, 5))
+                     / cnt.reshape(lx, 2, ly, 2, lz, 2).sum(axis=(1, 3, 5))).ravel()
             lv['Evec'] = E
             scaled = E * lv['g']
+            act = scaled > 0
+            lv['_scaled'] = scaled
+            lv['_edof_a'] = lv['edof'][act]
+            lv['_scaled_a'] = scaled[act]
             if li == 0 and self._pool is not None:
                 # Keep the pool's density in sync (needed by _apply_pooled),
                 # but compute the diagonal locally -- it's one O(nelem) call
-                # per solve, not per CG/smoothing iteration, so there's
-                # nothing to gain from splitting it, and it avoids one more
-                # host round-trip on the hot path.
+                # per solve, not per CG/smoothing iteration.
                 self._pool.set_density(backend.asnumpy(scaled))
-            d = xp.bincount(lv['edof'].ravel(),
-                            weights=(scaled[:, None] * self.diagKE[None, :]).ravel(),
+            d = xp.bincount(lv['_edof_a'].ravel(),
+                            weights=(lv['_scaled_a'][:, None]
+                                     * self.diagKE[None, :]).ravel(),
                             minlength=lv['ndof'])
-            d = xp.where(d == 0, 1.0, d)
-            lv['Minv'] = 1.0 / d
-            lv['_scaled'] = scaled
+            lv['free'] = xp.asarray(lv['free_bc']) & (d > 0)
+            lv['Minv'] = 1.0 / xp.where(d > 0, d, 1.0)
             if li == 0 and self._pool is not None and hasattr(self._pool, 'set_bc'):
                 # Keep the pool's per-device Jacobi weight/free-mask in sync
                 # for smooth() (see parallel_gpu_domain.DomainGPUMatVecPool
-                # .set_bc/.smooth). hasattr-guarded because the plain
-                # broadcast pool (parallel_gpu.GPUMatVecPool, the multi_gpu
-                # fallback one rung down) has no smoother of its own --
-                # MGSolver just keeps using its existing single-device
-                # _smooth loop then.
+                # .set_bc/.smooth).
                 self._pool.set_bc(backend.asnumpy(lv['Minv']),
                                    backend.asnumpy(lv['free']))
+            lv['Kinv'] = None
+            if li == last and li > 0:
+                lv['Kinv'], lv['free_idx'] = self._coarse_inverse(lv)
+
+    def _coarse_inverse(self, lv):
+        """Dense inverse of the coarsest operator on its free DOFs (host
+        numpy, moved to xp). Returns (None, None) if the level is too big or
+        the matrix is not positive definite; the V-cycle then falls back to
+        smoothing on that level."""
+        xp = self.xp
+        free = backend.asnumpy(lv['free'])
+        idx = np.flatnonzero(free)
+        n = idx.size
+        if n == 0 or n > self.COARSE_DIRECT_MAX:
+            return None, None
+        edof = backend.asnumpy(lv['_edof_a'])
+        sc = backend.asnumpy(lv['_scaled_a'])
+        K = np.zeros((lv['ndof'], lv['ndof']))
+        rows = np.repeat(edof, 24, axis=1).ravel()
+        cols = np.tile(edof, (1, 24)).ravel()
+        vals = (sc[:, None] * self._KE_host.ravel()[None, :]).ravel()
+        np.add.at(K, (rows, cols), vals)
+        Kff = K[np.ix_(idx, idx)]
+        try:
+            np.linalg.cholesky(Kff)
+        except np.linalg.LinAlgError:
+            return None, None
+        return xp.asarray(np.linalg.inv(Kff)), xp.asarray(idx)
 
     # -- operators ----------------------------------------------------------
     def _apply(self, li, u):
-        """Local (never pooled) matrix-free apply. Used by _vcycle's own
-        residual computation at every level, and by _smooth as a fallback
-        when no domain pool with a smooth() method is available (with one,
-        _smooth batches all its sweeps into one DomainGPUMatVecPool.smooth()
-        dispatch instead of calling this repeatedly). Splitting individual
-        calls like this across devices/processes, instead of batching a
-        whole sweep sequence into one dispatch, is a measured net loss --
-        each call pays a full per-device context-switch/sync overhead too
-        large to amortize against this little compute. See _apply_pooled
-        for the other call site meant to be pooled per-call.
-
-        Wall-clock time spent here accumulates into self._t_local."""
+        """Local (never pooled) matrix-free operator application on level ``li``. Used
+        for the V-cycle residuals and by ``_smooth``. Splitting such small calls
+        across devices costs more in dispatch/sync than it saves, so only the outer
+        CG matvec (``_apply_pooled``) goes through a pool. Time spent here
+        accumulates in ``self._t_local``."""
         t0 = time.perf_counter()
         xp = self.xp
         lv = self.levels[li]
-        ue = u[lv['edof']]
-        ke = (ue @ self.KE.T) * lv['_scaled'][:, None]
-        Ku = xp.bincount(lv['edof'].ravel(), weights=ke.ravel(),
+        ue = u[lv['_edof_a']]
+        ke = (ue @ self.KE.T) * lv['_scaled_a'][:, None]
+        Ku = xp.bincount(lv['_edof_a'].ravel(), weights=ke.ravel(),
                          minlength=lv['ndof'])
         out = xp.where(lv['free'], Ku, 0.0)
         self._t_local += time.perf_counter() - t0
@@ -355,9 +380,9 @@ class MGSolver:
         if self._pool is not None:
             Ku = xp.asarray(self._pool.apply(backend.asnumpy(u)))
         else:
-            ue = u[lv['edof']]
-            ke = (ue @ self.KE.T) * lv['_scaled'][:, None]
-            Ku = xp.bincount(lv['edof'].ravel(), weights=ke.ravel(),
+            ue = u[lv['_edof_a']]
+            ke = (ue @ self.KE.T) * lv['_scaled_a'][:, None]
+            Ku = xp.bincount(lv['_edof_a'].ravel(), weights=ke.ravel(),
                              minlength=lv['ndof'])
         out = xp.where(lv['free'], Ku, 0.0)
         self._t_pooled += time.perf_counter() - t0
@@ -365,25 +390,17 @@ class MGSolver:
         return out
 
     def _smooth(self, li, u, b, iters):
-        """Weighted-Jacobi smoothing, `iters` sweeps, level-0-pooled when a
-        domain pool with a genuinely-parallel smooth() is available and
-        enabled (see the two gates below). Disabled by default
-        (_TRY_POOLED_SMOOTH=False): a real ghost-element-ring implementation
-        exists and is mathematically correct (DomainGPUMatVecPool.smooth),
-        but measured slower than single-device smoothing, since per-pooled-
-        call dispatch overhead outweighs the benefit of splitting this
-        little compute across devices.
-        """
+        """Weighted-Jacobi smoothing, ``iters`` sweeps. Level 0 can be routed to a
+        domain pool's ``smooth()`` when enabled (see the gates below); this is off
+        by default because per-call dispatch overhead outweighs the gain."""
         xp = self.xp
         lv = self.levels[li]
         free = lv['free']
         Minv = lv['Minv']
         w = self.omega
-        # Two independent gates OR'd together: _TRY_POOLED_SMOOTH (class-
-        # level, GPU-only, stays False per the measurement above) and
-        # _pool_smooth_enabled (instance-level, CPU-only). Kept as two
-        # separate flags rather than one shared switch so a measured win on
-        # one backend can't silently re-enable a proven loss on the other.
+        # Two independent gates: _TRY_POOLED_SMOOTH (class level, GPU only) and
+        # _pool_smooth_enabled (instance level, CPU only). Kept separate so enabling
+        # one backend never re-enables the other.
         pooled_smooth_ok = (
             (self._TRY_POOLED_SMOOTH and getattr(self.plan, "kind", None) == "multi_gpu")
             or self._pool_smooth_enabled)
@@ -401,31 +418,39 @@ class MGSolver:
             u = u + w * xp.where(free, Minv * r, 0.0)
         return u
 
+    # Transfer operators: trilinear interpolation, applied as three 1D
+    # passes on the (z, y, x, component) node array -- much cheaper than a
+    # gather over 8 coarse nodes per fine node.
     def _restrict(self, li, r_fine):
         # R = P^T : scatter fine residual to coarse nodes.
         xp = self.xp
-        idx, wt = self.prolong[li]
-        Nc = self.levels[li + 1]['ndof'] // 3
-        rf = r_fine.reshape(-1, 3)
-        rc = xp.zeros((Nc, 3))
-        for c in range(3):
-            rc[:, c] = xp.bincount(idx.ravel(),
-                                   weights=(wt * rf[:, c][:, None]).ravel(),
-                                   minlength=Nc)
-        out = rc.reshape(-1)
-        return xp.where(self.levels[li + 1]['free'], out, 0.0)
+        Lfx, Lfy, Lfz = _node_dims(*self.levels[li]['dims'])
+        Lcx, Lcy, Lcz = _node_dims(*self.levels[li + 1]['dims'])
+        r = r_fine.reshape(Lfz, Lfy, Lfx, 3)
+        r = _restrict_axis(r, 2, Lcx, xp)
+        r = _restrict_axis(r, 1, Lcy, xp)
+        r = _restrict_axis(r, 0, Lcz, xp)
+        return xp.where(self.levels[li + 1]['free'], r.reshape(-1), 0.0)
 
     def _prolongate(self, li, e_coarse):
         xp = self.xp
-        idx, wt = self.prolong[li]
-        ec = e_coarse.reshape(-1, 3)
-        ef = (ec[idx] * wt[:, :, None]).sum(axis=1)     # (Nf, 3)
-        out = ef.reshape(-1)
-        return xp.where(self.levels[li]['free'], out, 0.0)
+        Lfx, Lfy, Lfz = _node_dims(*self.levels[li]['dims'])
+        Lcx, Lcy, Lcz = _node_dims(*self.levels[li + 1]['dims'])
+        e = e_coarse.reshape(Lcz, Lcy, Lcx, 3)
+        e = _prolong_axis(e, 0, Lfz, xp)
+        e = _prolong_axis(e, 1, Lfy, xp)
+        e = _prolong_axis(e, 2, Lfx, xp)
+        return xp.where(self.levels[li]['free'], e.reshape(-1), 0.0)
 
     def _vcycle(self, li, b):
         xp = self.xp
         if li == len(self.levels) - 1:
+            lv = self.levels[li]
+            if lv.get('Kinv') is not None:                     # direct solve
+                u = xp.zeros_like(b)
+                fi = lv['free_idx']
+                u[fi] = lv['Kinv'] @ b[fi]
+                return u
             return self._smooth(li, xp.zeros_like(b), b, 30)   # coarse "solve"
         u = self._smooth(li, xp.zeros_like(b), b, self.n_smooth)
         r = b - self._apply(li, u)
@@ -476,37 +501,26 @@ class MGSolver:
         rz = float(r @ z)
         # Default cap of 1000 is deliberately generous so a genuinely-
         # converging-but-slower solve finishes with a right answer instead
-        # of bailing early; actual divergence/stalling is caught within
-        # ~10-20 iterations by the guard below regardless.
+        # of bailing early; real divergence/stagnation is caught by the
+        # guard below.
         max_cg = max_cg or 1000
         self.last_iters = 0
         self.last_converged = False
         self.last_resid_ratio = float("nan")
-        # Stall/divergence guard: geometric MG's coarse-grid correction can
-        # under-represent essential BCs that only constrain a small/thin
-        # contact patch (common for real bearings), which can stall or
-        # actively diverge this preconditioner. Tracks the best (lowest)
-        # residual ratio seen so far; if the current ratio exceeds 5x that
-        # best after 10 iterations (enough runway for a harmless early
-        # bump), the run is losing ground, not just slow -- raise so the
-        # caller (fea.VoxelFEA._solve_multigrid) falls back to plain
-        # Jacobi-PCG instead of wasting the full max_cg budget.
+        # Divergence/stagnation guard. The PCG residual norm is not monotone and can
+        # rise several-fold before dropping fast, so a rise alone is not an error.
+        # Raise only on a non-finite or exploding residual, a non-SPD preconditioner
+        # (r.z < 0), or no new best residual for _STALL_ITERS iterations.
         _best_resid = float("inf")
-        _STALL_FACTOR = 5.0
-        _STALL_MIN_IT = 10
+        _best_it = 0
+        _BLOWUP = 1e4
+        _STALL_ITERS = 150
         for it in range(max_cg):
             Ap = self._apply_pooled(p)
             pAp = float(p @ Ap)
             if pAp == 0.0:
-                # p@Ap vanishing means the search direction carries no more
-                # energy w.r.t. the true operator -- CG has nothing left to
-                # improve along p, which for an SPD system means we're
-                # already at (numerical) convergence, not that something
-                # broke. Stop cleanly instead of a ZeroDivisionError; treat
-                # the current `u`/residual as the answer, same as a normal
-                # break, and let last_resid_ratio reflect however close we
-                # actually got (may be > tol on a hard edge case -- solve()'s
-                # own "did not converge" warning below still fires then).
+                # p@Ap == 0: the search direction carries no more energy, so for an SPD
+                # system CG is at numerical convergence. Stop instead of dividing by zero.
                 self.last_converged = (self.last_resid_ratio < tol)
                 break
             alpha = rz / pAp
@@ -520,43 +534,33 @@ class MGSolver:
             if self.last_resid_ratio < tol:
                 self.last_converged = True
                 break
-            _best_resid = min(_best_resid, self.last_resid_ratio)
-            if (self.last_iters >= _STALL_MIN_IT
-                    and self.last_resid_ratio > _STALL_FACTOR * _best_resid):
+            if self.last_resid_ratio < 0.99 * _best_resid:
+                _best_resid, _best_it = self.last_resid_ratio, self.last_iters
+            if (not np.isfinite(self.last_resid_ratio)
+                    or self.last_resid_ratio > _BLOWUP * max(_best_resid, 1.0)
+                    or self.last_iters - _best_it > _STALL_ITERS):
                 raise RuntimeError(
-                    f"MG-PCG stalled/diverged at iter {self.last_iters} "
-                    f"(resid ratio {self.last_resid_ratio:.3e}, best seen "
-                    f"{_best_resid:.3e}) -- likely a small/thin essential-BC "
-                    f"patch the coarse grid can't represent well, see "
-                    f"solve()'s stall-guard comment")
+                    f"MG-PCG diverged/stagnated at iter {self.last_iters} "
+                    f"(resid ratio {self.last_resid_ratio:.3e}, best "
+                    f"{_best_resid:.3e} at iter {_best_it})")
             z = self._vcycle(0, r)
             rz_new = float(r @ z)
+            if rz_new < 0.0:
+                raise RuntimeError(
+                    f"MG preconditioner not positive definite at iter "
+                    f"{self.last_iters} (r.z = {rz_new:.3e})")
             if rz == 0.0:
-                # Same reasoning as the pAp guard above: rz = r@z vanishing
-                # (typically because z itself vanished, e.g. an
-                # already-tiny residual smoothed to numerical zero) means
-                # the preconditioner has nothing left to contribute --
-                # restart the search direction from the raw preconditioned
-                # residual instead of dividing by zero (equivalent to a PCG
-                # restart, always a valid, still-convergent move, just
-                # potentially one that needs a few more iterations).
+                # r@z == 0: the preconditioned residual vanished. Restart the search
+                # direction from z (a valid PCG restart) instead of dividing by zero.
                 p = z.copy()
             else:
                 p = z + (rz_new / rz) * p
             rz = rz_new
         u = xp.where(free, u, 0.0)
         if not self.last_converged:
-            # Hitting max_cg without dropping below tol is not just "a bit
-            # slow": one V-cycle should get CG to a near-constant iteration
-            # count regardless of resolution (typically ~10-30 here), so
-            # exhausting the cap (the stall guard above should already have
-            # caught outright divergence) means either the preconditioner
-            # isn't helping for this problem/density state, or -- if this
-            # coincides with a pooled multi_gpu/multi_cpu plan -- the pooled
-            # matvec may be returning a result inconsistent with the local
-            # operator. Always printed (not gated on verbose): this is a
-            # correctness signal, and the returned `u` is being used by the
-            # caller regardless, converged or not.
+            # Hitting max_cg without converging means the preconditioner is not helping
+            # for this problem or, with a pooled plan, the pooled matvec disagrees with
+            # the local operator. Always printed: the caller uses the result either way.
             print(f"[VoxelSim FEA] WARNING: MG-PCG did not converge in "
                   f"{max_cg} iterations (tol={tol:g}, final residual ratio="
                   f"{self.last_resid_ratio:.3e}, plan="

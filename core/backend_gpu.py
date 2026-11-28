@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Compute-backend selection -- GPU edition (optional Cu-Py/CUDA path).
+"""Compute-backend selection -- GPU edition (optional CuPy/CUDA path).
 
 This file is shipped (renamed to ``backend.py``) ONLY in the separate GPU
 edition built by ``build_extension.py``. It is never part of the hosted
-extension, because Cu-Py cannot be bundled within the Extensions Platform size
+extension, because CuPy cannot be bundled within the Extensions Platform size
 limit.
 
-Cu-Py is NOT bundled: the user installs it themselves into Blender's Python, e.g.
+CuPy is NOT bundled: the user installs it themselves into Blender's Python, e.g.
 
     "<blender>/4.x/python/bin/python" -m pip install cupy-cuda12x
 
-If Cu-Py is missing, no CUDA device is present, or a quick self-test disagrees
+If CuPy is missing, no CUDA device is present, or a quick self-test disagrees
 with the CPU, every call transparently falls back to numpy -- so results are
 identical to the CPU edition, just slower.
 """
@@ -27,7 +27,7 @@ def is_gpu_build():
 
 
 def _cupy():
-    """Return the Cu-Py module if a CUDA device is usable, else None."""
+    """Return the CuPy module if a CUDA device is usable, else None."""
     try:
         import cupy as cp
         if cp.cuda.runtime.getDeviceCount() < 1:
@@ -61,7 +61,7 @@ def _self_test():
 
 
 def gpu_usable():
-    """Cached: True only if Cu-Py is present AND passes the self-test."""
+    """Cached: True only if CuPy is present AND passes the self-test."""
     global _GPU_OK
     if _GPU_OK is None:
         _GPU_OK = _self_test()
@@ -69,7 +69,7 @@ def gpu_usable():
 
 
 def gpu_device_count():
-    """Number of CUDA devices visible to Cu-Py (0 if Cu-Py/CUDA unusable).
+    """Number of CUDA devices visible to CuPy (0 if CuPy/CUDA unusable).
 
     Only meaningful once :func:`gpu_usable` is True -- callers should check
     that first, since this does not repeat the self-test.
@@ -84,7 +84,7 @@ def gpu_device_count():
 
 
 def get_xp(use_gpu=False):
-    """Return Cu-Py when the GPU is requested and validated, else numpy."""
+    """Return CuPy when the GPU is requested and validated, else numpy."""
     if use_gpu and gpu_usable():
         cp = _cupy()
         if cp is not None:
@@ -93,16 +93,40 @@ def get_xp(use_gpu=False):
 
 
 def asnumpy(a):
-    """Bring an array back to host numpy, whether it is a Cu-Py or numpy array."""
+    """Bring an array back to host numpy, whether it is a CuPy or numpy array."""
     if type(a).__module__.split(".")[0] == "cupy":
         import cupy as cp
         return cp.asnumpy(a)
     return np.asarray(a)
 
 
+def release_memory():
+    """Return cached GPU memory to the driver on every device.
+
+    CuPy keeps freed blocks in per-device pools; ``free_all_blocks()`` only
+    clears the current device. Safe to call at any time (best effort).
+    """
+    import gc
+    gc.collect()
+    cp = _cupy()
+    if cp is None:
+        return
+    try:
+        n = cp.cuda.runtime.getDeviceCount()
+    except Exception:
+        return
+    for dev in range(n):
+        try:
+            with cp.cuda.Device(dev):
+                cp.get_default_memory_pool().free_all_blocks()
+                cp.get_default_pinned_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+
+
 def gpu_status():
     if _cupy() is None:
-        return "GPU: Cu-Py not installed - using CPU"
+        return "GPU: CuPy not installed - using CPU"
     if gpu_usable():
-        return "GPU: Cu-Py ready (validated)"
+        return "GPU: CuPy ready (validated)"
     return "GPU: self-test failed - using CPU"

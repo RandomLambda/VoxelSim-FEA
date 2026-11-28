@@ -2,46 +2,24 @@
 """
 Compute-backend selection: CPU / single GPU / multi-GPU / multi-process CPU.
 
-This module is the single place that decides, for a given problem size (the
-FEA's reduced DOF count), which array module and which parallelism to use. It
-is identical in both editions (CPU-only and GPU); it only *asks* `backend`
-what is available (``is_gpu_build``, ``gpu_usable``, ``gpu_device_count``) and
-never imports Cu-Py itself, so it stays import-safe in the hosted CPU
-edition.
+The one place that decides, for a given problem size (reduced DOF count),
+which array module and which parallelism to use. It only *asks* ``backend``
+what is available and never imports CuPy itself, so it is import-safe in
+the CPU edition.
 
-Four tiers, gated by DOF count:
+AUTO chooses by DOF count:
 
-  ndof <  GPU_DOF                -> plain CPU (numpy), all available cores.
-  GPU_DOF <= ndof < MULTI_GPU_DOF -> single GPU if the GPU edition has one
-                                     that passed its self-test, else CPU.
-  ndof >= MULTI_GPU_DOF           -> split the matrix-free matvec across every
-                                     visible GPU (GPU edition, >1 device),
-                                     else across CPU worker processes if that
-                                     is available and beneficial at this size,
-                                     else falls back one rung at a time down
-                                     to plain CPU.
+  ndof >= MULTI_GPU_DOF, more than one usable GPU -> multi-GPU
+  ndof >= MULTI_CPU_DOF, no usable GPU            -> multi-process CPU
+  ndof >= GPU_DOF, GPU usable                     -> single GPU
+  otherwise                                       -> CPU (numpy, all cores)
 
-GPU_DOF (50,000) is the measured single-GPU-vs-CPU crossover: below it,
-kernel-launch and host<->device transfer overhead dominates the actual
-compute, so numpy on the CPU is faster in practice for the small grids
-typical of coarse levels.
-
-MULTI_GPU_DOF is set far above any size where multi-GPU has been measured to
-win: splitting the matvec across devices only pools the outer CG loop (not
-the multigrid V-cycle's local smoothing passes), so its cost is single-GPU's
-cost plus a roughly fixed per-call dispatch/sync overhead that does not
-shrink as the problem grows -- so the relative benefit gets worse with size,
-not better, at every size tested so far. AUTO therefore does not pick
-multi_gpu at any measured size; compute_mode="MULTI_GPU" remains available as
-an explicit, forced choice (see multigrid.py's _requested_mode / _init_pool),
-and this threshold should only be lowered after a fresh measurement shows a
-real win.
-
-MULTI_CPU_DOF (500,000) follows the same reasoning: multi-process CPU work
-only pays for itself once there is enough element work per worker to
-amortize the shared-memory hand-off/IPC cost every CG iteration; below that
-scale a single process (with the BLAS thread pool sized to the machine) is
-both simpler and faster.
+Below GPU_DOF, kernel-launch and host<->device transfer overhead outweigh
+the GPU's advantage. Splitting the matvec across devices adds a per-call
+dispatch cost that does not shrink with problem size, so AUTO only picks
+multi-GPU at very large sizes; MULTI_GPU can still be forced explicitly.
+Multi-process CPU only pays off once there is enough element work per
+worker to amortize the per-iteration shared-memory hand-off.
 """
 
 import os
@@ -49,10 +27,8 @@ import os
 from . import backend
 
 GPU_DOF = 50_000
-# Set far above any tested size so AUTO never picks multi_gpu until a real
-# measured win justifies lowering this (see module docstring).
-# compute_mode="MULTI_GPU" remains available as an explicit, forced choice
-# regardless of this threshold (see multigrid.py's _init_pool).
+# Far above any practical size, so AUTO effectively never picks multi-GPU;
+# compute_mode="MULTI_GPU" still forces it regardless of this threshold.
 MULTI_GPU_DOF = 50_000_000
 MULTI_CPU_DOF = 500_000
 
@@ -62,7 +38,7 @@ _THREADPOOL_LIMITER = None   # kept alive for the process lifetime
 class ComputePlan:
     """Resolved decision for one FEA/multigrid instance."""
 
-    __slots__ = ("kind", "xp", "n_workers", "label")
+    __slots__ = ("kind", "label", "n_workers", "xp")
 
     def __init__(self, kind, xp, n_workers, label):
         self.kind = kind            # 'cpu' | 'gpu' | 'multi_gpu' | 'multi_cpu'
@@ -144,11 +120,11 @@ def choose(ndof, mode="AUTO", cpu_threads=0, verbose=False):
                             f"CPU (numpy, {n_workers_cpu} BLAS threads)")
 
     def _gpu():
-        return ComputePlan("gpu", backend.get_xp(True), 1, "single GPU (Cu-Py)")
+        return ComputePlan("gpu", backend.get_xp(True), 1, "single GPU (CuPy)")
 
     def _multi_gpu():
         return ComputePlan("multi_gpu", backend.get_xp(True), n_gpus,
-                            f"multi-GPU ({n_gpus} devices, Cu-Py)")
+                            f"multi-GPU ({n_gpus} devices, CuPy)")
 
     def _multi_cpu():
         return ComputePlan("multi_cpu", backend.get_xp(False), n_workers_cpu,

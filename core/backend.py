@@ -1,15 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compute-backend selection -- CPU edition.
 
-This is the CPU-only backend that ships with the hosted extension. It imports
-nothing beyond numpy, so the add-on is fully self-contained and needs no Python
-wheels.
-
-The separate GPU edition replaces *this file* with ``backend_gpu.py`` (done by
-``build_extension.py``), which adds an optional Cu-Py/CUDA path. Every other
-module is identical and simply asks this backend which array library to use, so
-there is a single source of truth for the actual algorithms.
-"""
+The CPU-only backend shipped with the hosted extension; it needs nothing
+beyond numpy. The GPU edition replaces this file with ``backend_gpu.py``
+(done by ``build_extension.py``), which adds an optional CuPy path. Every
+other module asks this backend which array library to use."""
 
 import numpy as np
 
@@ -39,6 +34,10 @@ def gpu_usable():
 def gpu_device_count():
     """Number of usable CUDA devices. Always 0 in the CPU edition."""
     return 0
+
+
+def release_memory():
+    """Free cached accelerator memory (nothing to do in the CPU edition)."""
 
 
 def gpu_status():

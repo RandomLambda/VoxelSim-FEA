@@ -2,30 +2,23 @@
 """
 Multi-GPU matvec for the matrix-free FEA (GPU edition only).
 
-Mirrors ``parallel_cpu.CPUMatVecPool`` exactly: the element list is split
-into contiguous chunks, one per visible CUDA device, and each device
-computes a partial output vector (gather -> 24x24 matmul -> scale by density
--> scatter-add) which is then summed. Same non-approximation argument as the
-CPU version: because the scatter-add only writes by index, summing the
-per-device partials reproduces exactly what one full-precision bincount over
-all elements would give (up to floating-point summation-order round-off,
-identical in spirit to running the CPU pool with >1 worker).
+Mirrors ``parallel_cpu.CPUMatVecPool``: the element list is split into
+contiguous chunks, one per CUDA device; each device computes a partial output
+vector (gather -> 24x24 matmul -> density scale -> scatter-add) and the
+partials are summed on the host. Because the scatter-add only writes by
+index, the sum equals a single bincount over all elements up to
+floating-point summation order.
 
-Unlike the CPU pool this does NOT use separate OS processes -- Cu-Py already
-lets one Python process drive multiple CUDA devices via ``cp.cuda.Device(i)``
-context managers, so each "worker" here is just a per-device array cache in
-this process. Per apply() call: broadcast p to every device (host-staged),
-compute the local partial on each device, copy each partial back to host and
-sum there. Peer-to-peer device-to-device transfers are deliberately not
-used: enabling P2P requires ``cudaDeviceEnablePeerAccess``, which can fail
-silently on some topologies (e.g. GPUs on different PCIe root complexes, or
-mixed GPU models) -- host-staging is slower but always works.
+Unlike the CPU pool this uses one process: CuPy drives several devices
+through ``cp.cuda.Device(i)`` contexts. Each ``apply()`` broadcasts ``p`` to
+every device via the host, computes the partials and copies them back.
+Peer-to-peer transfers are not used, since enabling them can fail on some
+topologies; host staging always works.
 
-This module has not been exercised on real multi-GPU hardware. It only
-activates when compute_plan.choose() picks "multi_gpu" (ndof >=
-compute_plan.MULTI_GPU_DOF and >1 usable CUDA device). Run with the
-"Verbose solver log" option enabled and check the printed device count /
-timings the first time you use it on your machine.
+Multi-GPU is opt-in. It transfers full-length vectors on every call, so it is
+usually not faster than a single GPU; AUTO only selects it above
+``compute_plan.MULTI_GPU_DOF``. Enable "Verbose solver log" to see device
+counts and timings.
 """
 
 import numpy as np
@@ -128,7 +121,7 @@ class GPUMatVecPool:
         return self._reduce(partials)
 
     def close(self):
-        # Nothing to release explicitly -- Cu-Py device arrays are garbage
-        # collected normally; there is no persistent OS-level resource (no
-        # separate processes) unlike the CPU pool.
-        pass
+        """Drop all device buffers so their memory can be reclaimed."""
+        for lst in (self._edof_dev, self._KE_dev, self._evec_dev,
+                    self._diagKE_dev, self._p_dev):
+            lst.clear()

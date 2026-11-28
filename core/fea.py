@@ -2,20 +2,18 @@
 """
 Linear-elastic FEA on a regular voxel grid.
 
-8-node trilinear hexahedral elements, all identical in shape, so we build the
-element stiffness matrix KE once and run a *matrix-free* conjugate-gradient
-solve: K*u is evaluated element-by-element with vectorised numpy, never
-assembling a global sparse matrix (keeps us scipy-free).
+8-node trilinear hexahedral elements, all of identical shape, so the element
+stiffness matrix is built once and the conjugate-gradient solve is
+*matrix-free*: K*u is evaluated element by element with vectorized numpy,
+without assembling a global sparse matrix (no scipy needed).
 
-The solve is restricted to elements that actually exist (inside the build
-space): only their nodes get DOFs, so empty margin around the part costs
-nothing. All array work goes through the compute backend (``core.backend``):
-the hosted edition's backend is pure numpy, while the optional GPU edition's
-backend can route the same code onto a GPU array library. The maths is identical
-either way.
+Only elements that exist (inside the part) enter the system; only their
+nodes get DOFs, so empty margin costs nothing. Array work goes through
+``core.backend`` (numpy in the CPU edition, optionally CuPy in the GPU
+edition); the maths is identical.
 
-DOF numbering (original/full space): node n has DOFs [3n, 3n+1, 3n+2].
-Grid nodes: (nx+1)*(ny+1)*(nz+1) for an nx*ny*nz element grid.
+DOF numbering: node n has DOFs [3n, 3n+1, 3n+2]; an nx*ny*nz element grid has
+(nx+1)*(ny+1)*(nz+1) nodes.
 """
 
 import numpy as np
@@ -151,15 +149,10 @@ def build_edof(nx, ny, nz):
 # ---------------------------------------------------------------------------
 # Connectivity: drop voxel islands that cannot reach any support.
 #
-# A voxel (or small cluster) connected to the active region only by a
-# face/edge/corner, with no chain of active neighbours back to a fixed
-# (bearing) node, is a zero-energy rigid-body mode: nothing resists it
-# moving freely, so K is singular even though the main body is well-posed.
-# Removing such islands from the active set before solving fixes this at the
-# root rather than just failing to converge. Pure numpy (no
-# scipy.ndimage.label, see module docstring). Flood fill is iterative
-# 6-connected dilation from every element touching a fixed node, which
-# converges in O(grid diameter) passes, each O(nelem) vectorised numpy.
+# A cluster of voxels with no chain of face-adjacent active neighbours back
+# to a fixed node is a zero-energy rigid-body mode and makes K singular.
+# Such islands are removed before the solve by a 6-connected flood fill
+# (iterative dilation from every element touching a fixed node).
 # ---------------------------------------------------------------------------
 
 def seed_from_fixed_dofs(nx, ny, nz, fixed_dofs):
@@ -227,6 +220,186 @@ def drop_unsupported_islands(active3d, fixed_dofs):
     return kept, n_removed
 
 
+def solid_node_mask(active, dims):
+    """Bool per grid node: True if the node belongs to at least one solid
+    (active) element."""
+    nx, ny, nz = dims
+    act = np.asarray(active, dtype=bool).ravel()
+    out = np.zeros((nx + 1) * (ny + 1) * (nz + 1), dtype=bool)
+    if act.any():
+        node_ids = build_edof(nx, ny, nz)[act][:, 0::3] // 3
+        out[np.unique(node_ids)] = True
+    return out
+
+
+def _item_name(kind, i, names):
+    """'Support 'Cube.001' (#2)' / 'Support #2' for messages."""
+    nm = names[i] if names is not None and i < len(names) else None
+    return f"{kind} '{nm}' (#{i + 1})" if nm else f"{kind} #{i + 1}"
+
+
+_FREE_MOTIONS = ("slide along X", "slide along Y", "slide along Z",
+                 "rotate about X", "rotate about Y", "rotate about Z")
+
+
+def unheld_motion(fixed_dofs, force, dims):
+    """Rigid-body motion that the supports leave free AND the load pushes on,
+    as text ('slide along Y and rotate about Z'), or '' if the supports hold
+    the load.
+
+    The 6 rigid motions (3 translations, 3 rotations) are checked on the
+    fixed DOFs: those that no support removes are free. A free motion is
+    harmless as long as the load does no work on it (a roller along X under a
+    vertical load), but if it does, the system has no equilibrium: the part
+    would accelerate away and the solver returns a huge, meaningless
+    displacement. Typical causes: a support that catches only one or two
+    grid nodes (a hinge), an axis switched off, or a support that is missing.
+    Positions are in voxel units about the centre of the supports and loads,
+    scaled by the grid size, so rotations and translations weigh alike."""
+    force = np.asarray(force, dtype=float).reshape(-1, 3)
+    loaded = np.flatnonzero(force.any(axis=1))
+    fixed = np.asarray(fixed_dofs, dtype=np.int64)
+    if loaded.size == 0 or fixed.size == 0:
+        return ""
+    nxp, nyp = dims[0] + 1, dims[1] + 1
+
+    def ijk(n):
+        return np.stack([n % nxp, (n // nxp) % nyp, n // (nxp * nyp)],
+                        axis=1).astype(float)
+
+    fnode, faxis = fixed // 3, fixed % 3
+    pf, pl = ijk(fnode), ijk(loaded)
+    allp = np.vstack([pf, pl])
+    centre = 0.5 * (allp.min(axis=0) + allp.max(axis=0))
+    scale = float(max(dims))
+    xf, xl = (pf - centre) / scale, (pl - centre) / scale
+
+    m = fnode.size
+    R = np.zeros((m, 6))                      # rigid motions on the fixed DOFs
+    R[np.arange(m), faxis] = 1.0
+    for j in range(3):
+        e = np.zeros(3)
+        e[j] = 1.0
+        R[:, 3 + j] = np.cross(e, xf)[np.arange(m), faxis]
+    lam, vec = np.linalg.eigh(R.T @ R)
+    free = vec[:, lam <= 1e-8 * lam[-1]]      # motions no support removes
+    if free.shape[1] == 0:
+        return ""
+
+    fl = force[loaded]
+    g = np.concatenate([fl.sum(axis=0), np.cross(xl, fl).sum(axis=0)])
+    work = free.T @ g                         # load work on each free motion
+    if np.abs(work).max() <= 1e-6 * np.linalg.norm(fl, axis=1).sum():
+        return ""
+    mu = np.abs(free @ work)
+    parts = [_FREE_MOTIONS[i] for i in np.argsort(-mu) if mu[i] >= 0.3 * mu.max()]
+    return " and ".join(parts)
+
+
+def assemble_boundary_conditions(active, dims, bearings, loads, core=None,
+                                 bearing_names=None, load_names=None):
+    """Turn support/load node masks into fixed DOFs and a force vector.
+
+    active   : flat bool (nelem,), voxels that carry stiffness
+    bearings : list of (node_mask, (fix_x, fix_y, fix_z))
+    loads    : list of (node_mask, force_vector_N)
+    core     : optional flat bool (nelem,), subset of ``active``; only nodes of
+               these voxels may carry supports and loads (weakly filled boundary
+               voxels must neither anchor a support nor take a load). Default:
+               all of ``active``.
+    bearing_names, load_names : optional object names, only for the messages.
+
+    Only nodes of solid voxels count: fixing nodes outside the material does
+    nothing, and splitting a load over them would lose that share.
+
+    Returns (active, fixed_dofs, force, info). ``active`` has unsupported
+    islands removed; info = {'n_islands_removed', 'n_fixed_nodes',
+    'n_fixed_each' (list), 'n_load_nodes' (list), 'loads_missing' (indices)}.
+    Raises ValueError with a user-facing message if any support or any load
+    does not touch the part, or if the supports do not hold the load: a
+    support that silently does nothing would only show up as a part that
+    moves where the user expects it to be held."""
+    active = np.asarray(active, dtype=bool).ravel().copy()
+    nx, ny, nz = dims
+    ndof = 3 * (nx + 1) * (ny + 1) * (nz + 1)
+    core = None if core is None else (np.asarray(core, dtype=bool).ravel()
+                                      & active)
+    solid = solid_node_mask(active if core is None else core, dims)
+
+    fixed = []
+    n_fixed_each, missing_b = [], []
+    for i, (mask, (fx, fy, fz)) in enumerate(bearings):
+        idx = np.flatnonzero(np.asarray(mask, dtype=bool) & solid)
+        n_fixed_each.append(int(idx.size))
+        if idx.size == 0:
+            missing_b.append(i)
+            continue
+        for on, k in ((fx, 0), (fy, 1), (fz, 2)):
+            if on:
+                fixed.append(3 * idx + k)
+    if missing_b:
+        which = ", ".join(_item_name("Support", i, bearing_names)
+                          for i in missing_b)
+        raise ValueError(
+            f"{which} does not touch the part at this resolution -- it only "
+            f"covers empty space. Move/enlarge it so it reaches into the "
+            f"part, or raise the resolution")
+    fixed_dofs = (np.unique(np.concatenate(fixed)) if fixed
+                  else np.zeros(0, dtype=np.int64))
+    if fixed_dofs.size == 0:
+        raise ValueError("No support fixes any direction (X, Y and Z are all "
+                         "switched off)")
+
+    n_removed = 0
+    if active.any():
+        kept3d, n_removed = drop_unsupported_islands(
+            active.reshape(nx, ny, nz), fixed_dofs)
+        if n_removed:
+            active = kept3d.ravel()
+            if core is not None:
+                core = core & active
+            solid = solid_node_mask(active if core is None else core, dims)
+
+    force = np.zeros(ndof)
+    n_load_nodes, missing = [], []
+    for i, (mask, F) in enumerate(loads):
+        idx = np.flatnonzero(np.asarray(mask, dtype=bool) & solid)
+        n_load_nodes.append(int(idx.size))
+        if idx.size == 0:
+            missing.append(i)
+            continue
+        fv = np.asarray(F, dtype=float) / idx.size
+        for k in range(3):
+            force[3 * idx + k] += fv[k]
+
+    if missing:
+        # Silently dropping one of several loads would change the result
+        # without the user noticing.
+        which = ", ".join(_item_name("Load", i, load_names) for i in missing)
+        raise ValueError(
+            f"{which} does not reach the part at this resolution -- it only "
+            f"covers empty space or material that no support is connected "
+            f"to. Move/enlarge it so it reaches into the part, or raise the "
+            f"resolution")
+
+    free = unheld_motion(fixed_dofs, force, dims)
+    if free:
+        counts = ", ".join(f"{_item_name('Support', i, bearing_names)}: {n}"
+                           for i, n in enumerate(n_fixed_each))
+        raise ValueError(
+            f"The supports do not hold the load: the part would be free to "
+            f"{free}. Grid nodes held per support: {counts}. Make the "
+            f"support meshes larger (a support that catches one or two nodes "
+            f"acts like a hinge), switch on more of X/Y/Z, or add a support")
+
+    info = {'n_islands_removed': int(n_removed),
+            'n_fixed_nodes': int(sum(n_fixed_each)),
+            'n_fixed_each': n_fixed_each,
+            'n_load_nodes': n_load_nodes,
+            'loads_missing': missing}
+    return active, fixed_dofs, force, info
+
+
 # ---------------------------------------------------------------------------
 # Matrix-free solver (restricted to active elements)
 # ---------------------------------------------------------------------------
@@ -257,6 +430,7 @@ class VoxelFEA:
         self._compute_mode = compute_mode
         self._cpu_threads = cpu_threads
         self.use_multigrid = use_multigrid
+        self._mg_requested = use_multigrid
         self._mg = None                 # lazily built in solve(), see there
         self._fixed_dofs_full = np.zeros(0, dtype=np.int64)
         self.KE = _hex8_KE(E=1.0, nu=nu)
@@ -286,15 +460,10 @@ class VoxelFEA:
         self.last_resid_ratio = float("nan")
         self.resid_history = []
 
-        # Decide CPU / single-GPU / multi-GPU / multi-process-CPU for this
-        # grid's actual (reduced) DOF count -- see core/compute_plan.py for
-        # the thresholds. When the plan is "parallel" (multi_gpu/multi_cpu),
-        # the hot gather-matmul-scatter in _apply_K/_diagonal is delegated to
-        # a pool and the surrounding CG vector ops stay on host numpy (O(ndof),
-        # cheap, and the pool already hands back host arrays). Every matvec
-        # here goes through the pool when one is active, unlike
-        # core/multigrid.py's MGSolver whose V-cycle smoother/_restrict/
-        # _prolongate deliberately bypass the pool (see MGSolver.__init__).
+        # Pick CPU / single GPU / multi-GPU / multi-process CPU for this system's
+        # reduced DOF count (see core/compute_plan.py). For a parallel plan the
+        # gather-matmul-scatter in _apply_K/_diagonal goes through a pool and the
+        # remaining CG vector work stays on host numpy.
         self.plan = compute_plan.choose(self.ndof, mode=compute_mode,
                                         cpu_threads=cpu_threads,
                                         verbose=verbose)
@@ -353,6 +522,33 @@ class VoxelFEA:
             except Exception:
                 pass
             self._mg = None
+        backend.release_memory()
+
+    def _accelerated(self):
+        return self._pool is not None or self.xp is not np
+
+    def _to_cpu(self):
+        """Abandon GPU / worker pools and continue on plain single-process CPU."""
+        if self._pool is not None:
+            try:
+                self._pool.close()
+            except Exception:
+                pass
+            self._pool = None
+        if self._mg is not None:
+            try:
+                self._mg.close()
+            except Exception:
+                pass
+            self._mg = None
+        self.KE_x = self.KE
+        self.edof_x = self.edof
+        self.xp = np
+        self.plan = compute_plan.ComputePlan(
+            "cpu", np, 1, "CPU (accelerator fallback)")
+        self._compute_mode = "CPU"
+        self.use_multigrid = self._mg_requested
+        backend.release_memory()
 
     def set_fixed(self, fixed_dofs):
         """fixed_dofs: original global DOF indices to constrain."""
@@ -399,33 +595,34 @@ class VoxelFEA:
 
     def solve(self, Evec, f, tol=1e-4, max_cg=None, x0=None,
              progress_cb=None):
-        """Preconditioned CG. Returns full-length u (numpy).
+        """Preconditioned CG. Returns the full-length displacement vector (numpy).
 
-        Dispatches to a geometric-multigrid V-cycle preconditioner
-        (core.multigrid.MGSolver, ``use_multigrid=True`` by default) instead
-        of this class's original plain Jacobi (diagonal) preconditioning,
-        whose iteration count grows with grid size. MGSolver works on the
-        full regular grid rather than this class's active-element-compressed
-        DOF space, with inactive elements carrying e_min stiffness instead
-        of being dropped from the system. Construction/solve failures
-        (including a stall/divergence guard inside MGSolver.solve() itself,
-        see multigrid.py) fall back to plain Jacobi-PCG below rather than
-        aborting the solve, always printed (not gated on verbose).
+        Uses the geometric-multigrid V-cycle preconditioner of ``core.multigrid``
+        (``use_multigrid=True``) instead of plain Jacobi, whose iteration count grows
+        with grid size. A failure to build or run the multigrid solver (including its
+        stall guard) falls back to Jacobi-PCG; the reason is printed. A failed
+        accelerator (GPU or worker pool) continues on the CPU.
 
-        x0 : optional warm-start (full-length numpy) -- cuts CG iterations
-        when the structure changes only slightly between calls.
+        x0 : optional full-length warm start.
+        progress_cb : optional ``callback(iteration, resid_ratio, tol)``, called
+        after every CG iteration (no throttling here).
 
-        progress_cb : optional ``callback(iteration, resid_ratio, tol)``,
-        invoked after every CG iteration, for a caller that wants to
-        stream/plot convergence (e.g. core/solve_worker.py writing it to
-        status.json). solve() itself does no throttling.
-
-        self.resid_history collects every iteration's resid_ratio so a
-        caller can render a full convergence plot after the fact even
-        without hooking progress_cb.
-        """
+        ``resid_history`` collects every iteration's residual ratio."""
         if self.free is None:
             raise RuntimeError("call set_fixed() before solve()")
+        try:
+            return self._solve_dispatch(Evec, f, tol, max_cg, x0, progress_cb)
+        except Exception as exc:
+            if not self._accelerated():
+                raise
+            # A failed accelerator (e.g. out of device memory) must never
+            # abort the solve, only make it slower.
+            print(f"[VoxelSim FEA] accelerator failed ({exc}); "
+                  f"continuing on CPU.")
+            self._to_cpu()
+            return self._solve_dispatch(Evec, f, tol, max_cg, x0, progress_cb)
+
+    def _solve_dispatch(self, Evec, f, tol, max_cg, x0, progress_cb):
         if self.use_multigrid:
             u_full = self._solve_multigrid(Evec, f, tol=tol, max_cg=max_cg,
                                            x0=x0, progress_cb=progress_cb)
@@ -455,18 +652,16 @@ class VoxelFEA:
                       f"multigrid preconditioning) for this solve.")
                 self.use_multigrid = False
                 self._mg = None
+                backend.release_memory()
                 return None
 
-        # Full-grid density: e_min stiffness where this instance's active
-        # mask is False, same SIMP-style void convention multigrid.py's own
-        # docstring documents ("void elements carry e_min stiffness"). Evec
-        # here is already the caller's full-length (nelem) per-element
-        # stiffness scale (see core/solve_worker.py), never pre-restricted
-        # to active elements the way _Evec_active() restricts it for the
-        # Jacobi path below.
+        # Full-grid density with ZERO stiffness outside the active mask:
+        # MGSolver then drops nodes that touch no solid element, so it solves
+        # exactly the same system as the Jacobi path below (no e_min void
+        # material whose nodes could drift and skew max displacement).
         Evec_full = np.asarray(Evec, dtype=float)
-        Evec_mg = np.where(self.active_elems, Evec_full,
-                           Evec_full * self.e_min)
+        Evec_mg = np.where(self.active_elems, Evec_full, 0.0)
+
         f_full = np.asarray(f, dtype=float)
         max_cg_mg = max_cg  # MGSolver defaults this to 1000 when None
         try:
@@ -486,6 +681,7 @@ class VoxelFEA:
             except Exception:
                 pass
             self._mg = None
+            backend.release_memory()
             return None
 
         self.last_iters = self._mg.last_iters
@@ -496,19 +692,13 @@ class VoxelFEA:
 
     def _solve_jacobi(self, Evec, f, tol=1e-4, max_cg=None, x0=None,
                       progress_cb=None):
-        """Original plain Jacobi-(diagonal-)preconditioned CG, restricted to
-        active DOFs. Used directly when ``use_multigrid=False``, and as the
-        automatic fallback if MGSolver can't be built/doesn't converge (see
-        solve() above).
+        """Jacobi-(diagonal-)preconditioned CG on the active DOFs. Used directly when
+        ``use_multigrid=False`` and as the fallback when multigrid cannot be built or
+        does not converge (see ``solve``).
 
-        Convergence guards/diagnostics mirror multigrid.MGSolver.solve()
-        exactly (last_iters/last_converged/last_resid_ratio, zero-denominator
-        guards, an unconditional non-convergence warning): this path used to
-        have none of that, so silently under-converging here - which feeds
-        directly into every downstream compliance/sensitivity/stress number -
-        was invisible. It's a correctness signal, not a progress log line, so
-        the warning prints regardless of the verbose setting, same as MG's.
-        """
+        Same diagnostics as ``MGSolver.solve``: ``last_iters`` / ``last_converged`` /
+        ``last_resid_ratio``, guards against zero denominators, and a warning that is
+        always printed when CG does not converge."""
         if self.free is None:
             raise RuntimeError("call set_fixed() before solve()")
         xp = self.xp
@@ -601,6 +791,20 @@ class VoxelFEA:
         ce[self.active_elems] = np.einsum('ei,ei->e', ue, ke_ue)
         return ce
 
+    def element_stress_tensor(self, u_full, Evec):
+        """Per-element stress [xx, yy, zz, xy, yz, zx] at the centroid for ALL
+        elements, shape (nelem, 6); zero outside the active region. Same
+        unit-cube scaling as ``element_von_mises_stress``."""
+        u = np.asarray(u_full)
+        sig = np.zeros((self.nelem, 6))
+        if not np.any(self.active_elems):
+            return sig
+        ue = u[self.edof_full[self.active_elems]]
+        stress0 = (ue @ self._B0.T) @ self._C0.T
+        Evec_a = np.asarray(Evec, dtype=float)[self.active_elems]
+        sig[self.active_elems] = stress0 * Evec_a[:, None]
+        return sig
+
     def element_von_mises_stress(self, u_full, Evec):
         """Per-element von Mises stress for ALL elements (numpy, length nelem).
 
@@ -624,3 +828,98 @@ class VoxelFEA:
             + 3.0 * (txy ** 2 + tyz ** 2 + tzx ** 2), 0.0))
         vm[self.active_elems] = vm_a
         return vm
+
+
+# ---------------------------------------------------------------------------
+# Stress post-processing: surface extrapolation and the support/load zone
+# ---------------------------------------------------------------------------
+
+def von_mises(stress):
+    """Von Mises stress of tensors [xx, yy, zz, xy, yz, zx], shape (..., 6)."""
+    sx, sy, sz = stress[..., 0], stress[..., 1], stress[..., 2]
+    txy, tyz, tzx = stress[..., 3], stress[..., 4], stress[..., 5]
+    return np.sqrt(np.maximum(
+        0.5 * ((sx - sy) ** 2 + (sy - sz) ** 2 + (sz - sx) ** 2)
+        + 3.0 * (txy ** 2 + tyz ** 2 + tzx ** 2), 0.0))
+
+
+def extrapolate_surface_stress(stress, active, dims, phi=None):
+    """Move the stress of boundary voxels from the voxel centre to the surface.
+
+    A voxel's stress belongs to its centre, half a voxel below the surface it
+    exposes. For a linear stress profile (bending) the surface value is
+    ``s_c + d * (s_c - s_in)``, with ``s_in`` the stress of the next voxel
+    inwards and ``d`` the distance from the centre to the surface in voxel
+    sizes: 0.5 for a fully filled voxel, ``f - 0.5`` for a partially filled
+    one, where ``f`` is the fill of the voxel along the exposed direction,
+    estimated as its volume fraction relative to the neighbour inwards.
+    Applied per tensor component and per exposed face (so the free-
+    surface components decay towards zero as they should); a face is only
+    corrected if the neighbour inwards is active. Voxels without such a
+    neighbour keep their value.
+
+    stress : (nelem, 6), active : (nelem,) bool, phi : optional (nelem,)
+    volume fraction. Returns a corrected copy.
+    """
+    nx, ny, nz = dims
+    act = np.asarray(active, dtype=bool).reshape(nx, ny, nz)
+    s = np.asarray(stress, dtype=float).reshape(nx, ny, nz, 6)
+    ph = None if phi is None else np.asarray(phi, dtype=float).reshape(nx, ny, nz)
+    out = s.copy()
+
+    def shift(a, step, ax):
+        """a at index i + step along axis ``ax`` (False/0 beyond the grid)."""
+        res = np.zeros_like(a)
+        src = [slice(None)] * a.ndim
+        dst = [slice(None)] * a.ndim
+        if step > 0:
+            src[ax], dst[ax] = slice(step, None), slice(0, -step)
+        else:
+            src[ax], dst[ax] = slice(0, step), slice(-step, None)
+        res[tuple(dst)] = a[tuple(src)]
+        return res
+
+    for ax in range(3):
+        for sign in (1, -1):                     # side of the free surface
+            outward_empty = ~shift(act, sign, ax)
+            inward_ok = shift(act, -sign, ax)
+            m = act & outward_empty & inward_ok
+            if not m.any():
+                continue
+            s_in = shift(s, -sign, ax)
+            if ph is None:
+                d = 0.5
+            else:
+                d = np.clip(ph[m] / np.maximum(shift(ph, -sign, ax)[m], 1e-9),
+                            0.0, 1.0) - 0.5
+                d = d[:, None]
+            out[m] += d * (s[m] - s_in[m])
+    return out.reshape(-1, 6)
+
+
+def support_load_zone(dims, node_masks, radius_voxels):
+    """Bool (nelem,): elements within ``radius_voxels`` voxels (Chebyshev
+    distance, i.e. a cube) of any node set in ``node_masks``. Where supports
+    and loads act, the stress is singular and grows without bound under mesh
+    refinement; the key figure should not be taken from there."""
+    nx, ny, nz = dims
+    nodes = np.zeros((nx + 1) * (ny + 1) * (nz + 1), dtype=bool)
+    for m in node_masks:
+        nodes |= np.asarray(m, dtype=bool).ravel()
+    node3 = nodes.reshape(nz + 1, ny + 1, nx + 1).transpose(2, 1, 0)
+    # elements touching a marked node
+    z = np.zeros((nx, ny, nz), dtype=bool)
+    for ox in (0, 1):
+        for oy in (0, 1):
+            for oz in (0, 1):
+                z |= node3[ox:ox + nx, oy:oy + ny, oz:oz + nz]
+    r = int(max(0, np.ceil(radius_voxels) - 1))
+    for ax in range(3):                          # separable box dilation
+        for _ in range(r):
+            g = z.copy()
+            lo, hi = [slice(None)] * 3, [slice(None)] * 3
+            lo[ax], hi[ax] = slice(1, None), slice(0, -1)
+            g[tuple(lo)] |= z[tuple(hi)]
+            g[tuple(hi)] |= z[tuple(lo)]
+            z = g
+    return z.ravel()

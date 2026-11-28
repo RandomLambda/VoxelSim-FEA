@@ -1,46 +1,31 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
-Multi-process CPU matvec for the matrix-free FEA (stdlib only, no wheel).
+Multi-process CPU matvec for the matrix-free FEA (stdlib and numpy only).
 
-The dominant cost of one CG iteration is ``K(rho) @ p``: for every element,
-gather its 24 nodal values, multiply by the (shared, precomputed) 24x24
-element stiffness matrix, scale by that element's density, and scatter-add
-into the global vector (see ``fea.VoxelFEA._apply_K`` / ``multigrid.py``'s
-``_apply``). Because the scatter-add only ever *writes by index* into the
-output vector, this splits perfectly across independent workers by simply
-partitioning the ELEMENT list into contiguous chunks -- no spatial halo
-exchange is needed at all: each worker computes a partial output vector (the
-same full length as the real one, zero everywhere it didn't touch) and the
-partials are summed. That sum is exactly what a single-process bincount over
-all elements would have produced, so this is not an approximation.
+The dominant cost of a CG iteration is ``K(rho) @ p``: per element, gather 24
+nodal values, multiply by the shared 24x24 element stiffness, scale by the
+element's density and scatter-add into the global vector (see
+``fea.VoxelFEA._apply_K`` and ``multigrid.MGSolver._apply``). The scatter-add
+only writes by index, so the element list can be split into contiguous
+chunks across workers with no halo exchange: each worker produces a
+full-length partial vector and the partials are summed. The result equals a
+single-process bincount over all elements.
 
-Everything that is O(ndof) (the CG scalar recurrence: dot products, vector
-adds, the preconditioner apply) stays on the calling process, unparallelized
--- it is cheap. Only the O(nelem * 24) gather-matmul-scatter is farmed out.
+Everything O(ndof) (dot products, vector updates, the preconditioner) stays
+in the calling process; only the O(nelem * 24) gather-matmul-scatter is
+farmed out.
 
-Implementation notes:
-  * Workers are persistent (spawned once per solve, not per iteration) and
-    communicate through ``multiprocessing.shared_memory`` blocks, so the
-    large arrays (`p`, per-worker output, per-worker density) are never
-    pickled -- only a tiny "go do this op" signal crosses per call.
-  * Uses the 'spawn' start method everywhere (safe on Windows/macOS, and
-    avoids ever forking a process that has bpy loaded -- this module is only
-    ever imported inside the already-isolated solver subprocess, but 'spawn'
-    is used regardless to keep behaviour identical on every platform).
-  * Correctness of the partitioning is covered by tests/test_core.py, which
-    checks the pooled result against plain single-process bincount.
-  * Each worker pins its own BLAS thread pool (OpenBLAS/MKL, via
-    threadpoolctl) to 1 thread. Without this, ``contrib = ue @ KE.T`` --
-    small, but still a BLAS call -- lets every worker's numpy spin up its
-    own default-sized thread pool (typically = all logical cores), so
-    N_workers processes each try to claim every core at once: pure
-    oversubscription on top of the N-way process split that is supposed to
-    be the parallelism, and it doesn't fail loudly, it just thrashes (more
-    workers or bigger chunks make it worse, not better). The calling
-    process's own BLAS thread count is intentionally left alone here (its
-    O(ndof) vector work is cheap and does not run inside these workers) --
-    see compute_plan.choose()'s multi_cpu branch for where that side is
-    capped.
+Notes:
+  * Workers are persistent (started once per solve) and share ``p``, the
+    per-worker output and the per-worker density through
+    ``multiprocessing.shared_memory``; only a small command signal crosses
+    per call.
+  * The 'spawn' start method is used on every platform, so a process with
+    ``bpy`` loaded is never forked.
+  * Each worker limits its BLAS thread pool to one thread (via threadpoolctl,
+    if available). Otherwise N workers would each start a full-size pool and
+    oversubscribe the cores. The calling process is capped separately in
+    ``compute_plan.choose``.
 """
 
 import multiprocessing as mp
@@ -168,7 +153,7 @@ class CPUMatVecPool:
                   f"processes over {nelem} elements ({self.ndof} DOF)")
 
     def _run(self, op):
-        for cmd, evt in zip(self._cmds, self._evt_go):
+        for cmd in self._cmds:
             cmd.value = op
         for evt in self._evt_go:
             evt.set()
@@ -209,7 +194,7 @@ class CPUMatVecPool:
             return
         self._closed = True
         try:
-            for cmd, evt in zip(self._cmds, self._evt_go):
+            for cmd in self._cmds:
                 cmd.value = _CMD_STOP
             for evt in self._evt_go:
                 evt.set()

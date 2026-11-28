@@ -1,29 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """
-Result visualization: scalar field -> colors, on DEDICATED result meshes.
+Result visualization: scalar field -> colors on dedicated result meshes.
 
-A linear FEA here runs once on an already-designed part, so each result
-(Stress / Displacement / Safety) is baked onto its own dedicated, independent
-COPY of the part's mesh (see ``duplicate_result_object``), with all inherited
-material slots cleared first so our Attribute->Emission material in slot 0
-is the only one that can possibly be visible. Coloring the user's own part
-object in place was tried first and found fragile: a part with its own
-multi-material setup could leave some faces showing the user's material
-since only slot 0 was replaced, and the object's own display settings could
-fight ours.
+Each result (stress, displacement, safety factor) is baked onto its own copy
+of the part's mesh (``duplicate_result_object``) with all inherited material
+slots cleared, so the Attribute->Emission material in slot 0 is the only one
+that can show. The user's own part is never modified.
 
-``apply_stress_colors`` samples the voxel-grid scalar field (von Mises
-stress, a displacement-magnitude field, or a derived safety-factor field --
-see operators.py) directly on that mesh: a smooth per-VERTEX trilinear blend
-(``field_vertex_colors``) for the continuous, node-centered displacement
-field, or a flat per-FACE, no-interpolation nearest-cell color
-(``field_face_colors``) for the element-centered stress/safety fields, which
-genuinely jump voxel-to-voxel and would otherwise show Gouraud-interpolation
-artifacts (see field_face_colors' own docstring).
+``apply_stress_colors`` samples the voxel-grid field on that mesh: smooth
+per-vertex trilinear blending for the node-centered displacement field, flat
+per-face nearest-cell colors for the element-centered stress and safety
+fields (which jump from voxel to voxel and would show interpolation
+artifacts otherwise). "Contour" shading bakes the normalized value instead
+and bands it in the shader.
 
-The voxel-cloud cross-section (every active/solid element as its own real,
-colored cube, clipped by a movable Empty via Geometry Nodes) shows which
-internal voxels are most stressed.
+The cross-section draws every solid element as its own colored cube, clipped
+by a movable Empty via Geometry Nodes.
 """
 
 import numpy as np
@@ -41,15 +33,8 @@ except Exception:
 # ---------------------------------------------------------------------------
 
 def _band_t(t, bands):
-    """Quantize ``t`` (in [0, 1]) into ``bands`` discrete levels, each
-    mapped to its own band midpoint -- what turns the colormap into a
-    "Contour"/banded plot (properties.color_mode == 'BANDED'): a flat color
-    per band with a hard step at every band boundary, the same look most
-    FEA packages call a "banded" contour plot (as opposed to "smooth"/
-    continuous). ``bands`` <= 1 or falsy returns ``t`` unchanged (the
-    original fully-continuous "Pixel" behaviour) -- callers don't need to
-    special-case that themselves.
-    """
+    """Quantize ``t`` in [0, 1] into ``bands`` levels, each mapped to its band
+    midpoint ("Contour" shading). ``bands`` <= 1 or None returns ``t`` unchanged."""
     if not bands or bands <= 1:
         return t
     idx = np.minimum((t * bands).astype(np.int64), int(bands) - 1)
@@ -59,17 +44,10 @@ def _band_t(t, bands):
 def _jet_rgb(t, bands=None):
     """Classic FEA blue -> cyan -> green -> yellow -> red colormap.
 
-    t : array-like in [0, 1] (values outside are clamped). Returns (N, 3)
-    RGB floats in [0, 1]. Pure numpy, headless-testable.
-
-    Used both for von Mises stress (high t = high stress = red) and for a
-    safety-factor field, where the caller passes an already-inverted/negated
-    field so that t=1 still means "worst" (lowest safety factor) -- see
-    operators.py's ``_safety_field``.
-
-    bands : forwarded to _band_t -- pass an int to get discrete "Contour"
-    color bands instead of the continuous default.
-    """
+    t : array-like in [0, 1] (values outside are clamped). Returns (N, 3) RGB
+    floats in [0, 1]. ``bands``: int for discrete "Contour" bands (see _band_t).
+    For the safety-factor field the caller passes the negated field, so t=1 still
+    means "worst"."""
     t = np.clip(np.asarray(t, dtype=float), 0.0, 1.0)
     t = _band_t(t, bands)
     r = np.clip(np.minimum(4 * t - 1.5, -4 * t + 4.5), 0.0, 1.0)
@@ -79,21 +57,14 @@ def _jet_rgb(t, bands=None):
 
 
 def extrapolate_field_into_margin(field3d, active3d, iterations=3):
-    """Extend field3d a few voxels past the active region by nearest-active
-    averaging, so a trilinear sample near the true surface always blends
-    between real material values instead of the artificial 0.0 that
-    field3d holds outside the active region.
+    """Extend ``field3d`` a few voxels past the active region by iterative
+    6-neighbour averaging of the nearest known values.
 
-    Without this, a surface vertex near a sloped or staggered boundary
-    blends toward the artificial zero purely due to where the voxel grid
-    falls relative to the real geometry, showing up as "blue rings" on
-    sloped faces unrelated to the actual stress state. Iterative 6-neighbour
-    averaging, ``iterations`` layers deep, fills a thin margin with the
-    nearest real value; 2-3 layers is enough since a real surface is never
-    more than about one voxel outside the last active center. Node-based
-    fields (displacement) are already correct at the boundary and don't need
-    this.
-    """
+    Trilinear sampling near the surface would otherwise blend toward the
+    artificial 0.0 outside the active region and show blue rings on sloped
+    faces. 2-3 layers suffice, since the surface is never more than about one
+    voxel outside the last active center. Node-based fields (displacement) are
+    correct at the boundary and do not need this."""
     field3d = np.asarray(field3d, dtype=np.float64).copy()
     known = np.asarray(active3d, dtype=bool).copy()
     if not known.any() or known.all():
@@ -154,16 +125,10 @@ def _sample_field_trilinear(field3d, origin, vsize, points):
 
 
 def _sample_field_nearest(field3d, origin, vsize, points):
-    """Nearest-cell sample of a voxel-centered scalar field at world points --
-    the exact value the element itself holds, no blending with neighbours.
-
-    Matches the lookup ``voxel_cloud_to_object`` uses, so sampling with this
-    function reproduces the voxel-cloud's own per-cell contrast exactly.
-    Used by ``field_face_colors`` for flat per-face coloring only -- never
-    for per-vertex coloring, since a discontinuous nearest-cell value on
-    individual vertices that then get Gouraud-interpolated across a triangle
-    produces visible diagonal banding (see field_face_colors' docstring).
-    """
+    """Nearest-cell sample of a voxel-centered scalar field at world points: the
+    exact value the element holds, without blending. Used for flat per-face
+    coloring (``field_face_colors``); matches the lookup of
+    ``voxel_cloud_to_object``."""
     nx, ny, nz = field3d.shape
     origin = np.asarray(origin, dtype=float)
     points = np.asarray(points, dtype=float)
@@ -177,16 +142,11 @@ def _sample_field_nearest(field3d, origin, vsize, points):
 
 
 def _local_to_world(local_verts, matrix_world):
-    """Transform (N,3) object-local vertex coords to world space.
+    """Transform (N, 3) object-local vertex coordinates to world space.
 
-    field3d/origin are always defined in world space (see voxelize.Grid),
-    while Mesh.vertices.foreach_get('co') returns object-local coordinates.
-    Sampling field3d directly with local coords would only be correct for an
-    object at the world origin with an identity transform; for any
-    translated/rotated part it would silently sample the wrong voxels.
-    ``matrix_world`` should be the result object's matrix (duplicate_result_
-    object sets it equal to the source part's matrix_world, so either works).
-    """
+    ``field3d``/``origin`` are in world space while mesh vertex coordinates are
+    object-local, so sampling with local coordinates is only correct for an
+    object with an identity transform."""
     local_verts = np.asarray(local_verts, dtype=np.float64)
     if len(local_verts) == 0:
         return local_verts
@@ -199,25 +159,17 @@ def _local_to_world(local_verts, matrix_world):
 
 def field_vertex_colors(field3d, origin, vsize, verts, vmax, vmin=0.0,
                         active3d=None):
-    """Map a per-voxel scalar field onto per-vertex RGBA colors, smoothly
-    (plain trilinear -- see _sample_field_trilinear). Returns (N, 4) float
-    RGBA in [0, 1]. This is "Pixel" shading's continuous path -- for
-    "Contour" (banded) shading see _apply_contour_colors /
-    _ensure_contour_material instead, which band in the shader after
-    interpolation rather than baking pre-quantized colors here.
+    """Map a per-voxel scalar field onto per-vertex RGBA colors by trilinear
+    sampling. Returns (N, 4) floats in [0, 1].
 
-    Only used for fields that are themselves already continuous/smooth
-    (currently: displacement, a node-centered field with no natural jumps
-    between neighbouring samples) -- for element-centered fields (stress,
-    safety) that do have real cell-to-cell jumps, use field_face_colors
-    instead (see its docstring).
+    Used for continuous fields (displacement); element-centered fields (stress,
+    safety) use ``field_face_colors`` instead. "Contour" shading bakes the raw
+    value (``_apply_contour_colors``) rather than colors.
 
-    active3d : pass the solve's active-element mask for element-centered
-    fields -- the field is extrapolated a few voxels past the true material
-    boundary first (see extrapolate_field_into_margin) so sampling near the
-    real surface never blends toward the artificial zero outside the part.
-    Leave None for fields already correct at the boundary (displacement).
-    """
+    active3d : active-element mask for element-centered fields; the field is
+    extrapolated past the material boundary first (see
+    ``extrapolate_field_into_margin``). None for fields that are already correct
+    at the boundary."""
     verts = np.asarray(verts, dtype=float)
     if len(verts) == 0:
         return np.zeros((0, 4))
@@ -232,27 +184,17 @@ def field_vertex_colors(field3d, origin, vsize, verts, vmax, vmin=0.0,
 
 def field_face_colors(field3d, origin, vsize, face_points, vmax, vmin=0.0,
                       active3d=None):
-    """Map a per-voxel scalar field onto per-FACE (flat, no interpolation)
-    RGBA colors -- one color per face, its own nearest-cell value, mirroring
-    how voxel_cloud_to_object colors each independent cube.
+    """Map a per-voxel scalar field onto per-FACE (flat) RGBA colors: one color per
+    face from its nearest cell, like the coloring of the voxel cloud. Returns
+    (N, 4) floats in [0, 1].
 
-    Any per-vertex scheme (trilinear, nearest, or a blend) still gets
-    Gouraud-interpolated by the GPU across each triangle, which is fine for
-    a smooth field but produces visible diagonal streaking for
-    element-centered fields (stress/safety) that genuinely jump from one
-    voxel to the next, following the mesh's own triangulation rather than
-    the underlying field. Giving every face one flat color removes that
-    failure mode: the surface reads as many small flat facets, same as the
-    voxel cloud. ``_ensure_surface_resolution`` subdivides the mesh down to
-    roughly half a voxel per edge so those facets stay small enough to show
-    local detail.
+    Per-vertex colors are interpolated across each triangle, which streaks
+    diagonally for element-centered fields (stress, safety) that jump from voxel
+    to voxel. One flat color per face avoids that; ``_bisect_to_voxel_grid``
+    keeps every face inside one voxel so it shows local detail.
 
-    face_points : (N, 3) sample point per face (its center) -- see
-    apply_stress_colors, which computes these from the mesh's own polygons.
-    This is "Pixel" shading's exact-per-cell path -- for "Contour" (banded)
-    shading see _apply_contour_colors / _ensure_contour_material instead.
-    Returns (N, 4) float RGBA in [0, 1].
-    """
+    face_points : (N, 3) sample point (center) per face, see
+    ``apply_stress_colors``. For "Contour" shading see ``_apply_contour_colors``."""
     face_points = np.asarray(face_points, dtype=float)
     if len(face_points) == 0:
         return np.zeros((0, 4))
@@ -302,27 +244,18 @@ _CONTOUR_MAT = "VoxelSimFEA_ResultPreview_Contour"
 
 
 def _ensure_contour_material(bands):
-    """Build/update the procedural "Contour" shading material.
+    """Build or update the procedural "Contour" material.
 
-    Reads the raw continuous t value (0..1, already vmin/vmax-normalized)
-    from the _CONTOUR_ATTR point attribute, which the GPU Gouraud-
-    interpolates smoothly across every face, quantizes it into ``bands``
-    discrete steps in the shader (after interpolation, per rendered pixel),
-    then computes the same jet colormap _jet_rgb uses in numpy as a shader
-    node graph, emitted flat (Attribute -> Emission).
+    Reads the normalized value (0..1) from the ``_CONTOUR_ATTR`` point attribute,
+    which the GPU interpolates across each face, quantizes it into ``bands``
+    steps in the shader and maps it through the same jet colormap as
+    ``_jet_rgb``, emitted flat (Attribute -> Emission).
 
-    Banding is done after interpolation rather than before (pre-quantizing
-    per vertex and letting Gouraud blend between flat colors) because the
-    latter produces a soft linear blend zone at each band edge that follows
-    the mesh's vertex layout, not the field. Quantizing the interpolated
-    value per-pixel instead makes each band edge trace the field's true
-    iso-value line, limited only by mesh resolution (see
-    _ensure_surface_resolution).
-
-    One shared material for every Contour-shaded result object; rebuilt from
-    scratch each call rather than diffed/reused, since that's cheap enough
-    to redo on every recolor.
-    """
+    Banding after interpolation (rather than interpolating pre-banded vertex
+    colors) makes band edges follow the field's iso-lines instead of the mesh
+    layout; their smoothness is limited by mesh resolution (see
+    ``refine_triangles``). One material is shared by all
+    Contour-shaded result objects and rebuilt on every call."""
     mat = bpy.data.materials.get(_CONTOUR_MAT)
     if mat is None:
         mat = bpy.data.materials.new(_CONTOUR_MAT)
@@ -479,21 +412,14 @@ def _bake_scalar_attribute(obj, name, values):
 
 
 def _bake_colors(obj, rgba, domain='POINT'):
-    """Write an RGBA array onto obj as a FLOAT_COLOR color attribute, plus
-    the flat Attribute->Emission preview material in slot 0.
+    """Write an RGBA array onto ``obj`` as a FLOAT_COLOR attribute and assign the
+    Attribute->Emission preview material to slot 0.
 
-    domain='POINT' : one color per vertex, Gouraud-interpolated by the GPU --
-    right for a smooth/continuous field (displacement) or the voxel cloud.
-    domain='CORNER' : one color per face-corner, every corner of a face
-    given the same value (see _bake_face_colors), for a flat per-face color
-    -- right for an element-centered field (stress, safety) that jumps from
-    one voxel to the next (see field_face_colors' docstring).
-
-    A color-attribute's domain can't be changed in place once created, so an
-    existing attribute in the wrong domain is dropped and recreated.
-
-    Material slots below slot 0 are left untouched.
-    """
+    domain='POINT': one color per vertex (interpolated), for smooth fields and
+    the voxel cloud. domain='CORNER': one color per face corner, equal within a
+    face, for flat per-face coloring (``_bake_face_colors``). An existing
+    attribute in the wrong domain is dropped and recreated. Material slots below
+    slot 0 are left untouched."""
     me = obj.data
     if len(me.vertices) == 0:
         return
@@ -541,49 +467,22 @@ def _bake_face_colors(obj, face_rgba):
     _bake_colors(obj, loop_rgba, domain='CORNER')
 
 
-_SUBDIV_MAX_VERTS = 1_000_000  # hard cap: never let a fine grid + a big/
-                               # simple part explode into an unusable count.
-_SUBDIV_MAX_PASSES = 4          # corrective passes for whatever grid_fill
-                                # doesn't perfectly equalize in one shot --
-                                # NOT the mechanism that reaches target
-                                # resolution (that's the direct cuts-count
-                                # computation below, done in ~1 pass
-                                # regardless of how large the part is).
-_SURFACE_SUBDIV_FACTOR = 0.5    # subdivide down to HALF the voxel size, not
-                                # a full voxel -- one vertex per voxel is too
-                                # coarse for field_vertex_colors to trace a
-                                # smooth field's real gradient across a face;
-                                # ~2x2 vertices per voxel gives the Gouraud
-                                # interpolation enough samples to follow it.
-                                # Used for displacement (always) and for
-                                # stress/safety's Contour-mode PRE-check --
-                                # see _CONTOUR_SUBDIV_FACTOR below for why
-                                # Contour needs much finer than this.
-_CONTOUR_SUBDIV_FACTOR = 0.15   # Contour shading's band edges are only as
-                                # smooth as the mesh resolves the underlying
-                                # field; the default 0.5 factor is too coarse
-                                # and renders a visible zigzag following
-                                # triangle edges rather than the field's
-                                # curve, so Contour subdivides several times
-                                # finer (still capped by _SUBDIV_MAX_VERTS).
+_SUBDIV_MAX_VERTS = 1_000_000   # hard cap on faces from voxel-grid slicing
+_REFINE_MAX_VERTS = 250_000     # budget for the refined result mesh
+_AREA_PER_VERTEX = 0.3          # measured: refined surface area per vertex, in edge_len**2
+_SURFACE_SUBDIV_FACTOR = 0.5    # target edge length as a fraction of the voxel size
+_CONTOUR_SUBDIV_FACTOR = 0.25   # finer, so Contour band edges follow the field; a test
+                                # render looks the same as at 0.15 (0.03 % of pixels differ)
 
 
 def _triangulate_ngons(mesh):
-    """In-place: convert every polygon with more than 4 sides into clean
-    triangles (bmesh.ops.triangulate, BEAUTY method). Tris and quads are
-    left untouched.
+    """Triangulate every polygon with more than 4 sides in place (BEAUTY method).
+    Triangles and quads are untouched.
 
-    Runs on every duplicated result object before any subdivision, because
-    bmesh.ops.subdivide_edges' use_grid_fill=True (see
-    _ensure_surface_resolution) cleanly fills a quad with a regular grid but
-    can fall back to a fan fill on an ngon -- a fan fill radiates thin, long
-    triangles from a single hub vertex, and interpolating a real field
-    across one produces a long unphysical color spike/streak across the
-    surface. Triangulating ngons first with BEAUTY (well-shaped triangles)
-    avoids that fallback entirely.
-
-    Non-fatal: any bmesh hiccup just leaves the mesh's ngons as they were.
-    """
+    Runs before subdivision: ``subdivide_edges(use_grid_fill=True)`` fills a quad
+    with a regular grid but can fall back to a fan fill on an n-gon, whose long
+    thin triangles produce color streaks. Non-fatal: on any bmesh error the mesh
+    is left as it was."""
     if not _HAS_BPY:
         return
     try:
@@ -600,108 +499,199 @@ def _triangulate_ngons(mesh):
         print(f"[VoxelSim FEA] ngon triangulation skipped: {exc}")
 
 
-def _ensure_surface_resolution(mesh, target_edge_len):
-    """In-place, shape-preserving subdivision of ``mesh`` so no edge is much
-    longer than ``target_edge_len`` (normally the solve's voxel size).
+def _split_triangles(tris, mid, verts, metric):
+    """One refinement step of ``refine_triangles``. ``mid`` is (3, T): the new
+    vertex on edge k (V[k] -> V[k+1]) of every triangle, or -1 if that edge is
+    not split. Every triangle is replaced by 1 (no split edge), 2 (one), 3
+    (two) or 4 (three split edges) triangles that keep its orientation."""
+    split = mid >= 0
+    n_split = split.sum(axis=0)
+    out = [tris[n_split == 0]]
 
-    Vertex colors are linearly (Gouraud) interpolated across each face by
-    the GPU, so a plain low-poly part would only ever show one smooth blend
-    per face regardless of how exact the per-vertex sample is. Subdividing
-    the surface down to roughly voxel resolution gives ``field_face_colors``
-    (see apply_stress_colors) small enough facets to resolve per-element
-    detail, and gives ``field_vertex_colors`` enough vertices to trace a
-    smooth field's real gradient.
+    i = np.flatnonzero(n_split == 3)
+    if i.size:
+        a, b, c = tris[i, 0], tris[i, 1], tris[i, 2]
+        mab, mbc, mca = mid[0, i], mid[1, i], mid[2, i]
+        out += [np.stack([a, mab, mca], 1), np.stack([mab, b, mbc], 1),
+                np.stack([mca, mbc, c], 1), np.stack([mab, mbc, mca], 1)]
 
-    The cut count for each pass is computed directly from the current
-    longest offending edge (ceil(longest / target) - 1) so the target
-    resolution is reached in a single pass regardless of part size; the
-    remaining passes only mop up whatever one subdivide_edges call didn't
-    fully equalize (e.g. ngons from grid_fill on non-quad topology).
+    i = np.flatnonzero(n_split == 1)
+    if i.size:
+        k = np.argmax(split[:, i], axis=0)             # the split edge
+        a, b, c = tris[i, k], tris[i, (k + 1) % 3], tris[i, (k + 2) % 3]
+        m = mid[k, i]
+        out += [np.stack([a, m, c], 1), np.stack([m, b, c], 1)]
 
-    Uses plain "SIMPLE" edge subdivision (no smoothing/shrinking, so the
-    part's actual shape never changes). Non-fatal: any bmesh hiccup just
-    leaves the mesh at whatever resolution it reached. If the vertex cap is
-    hit before reaching target_edge_len everywhere, that is reported (see
-    below) instead of silently shipping a coarser-than-intended preview.
-    """
-    if not target_edge_len or target_edge_len <= 0:
-        return
+    i = np.flatnonzero(n_split == 2)
+    if i.size:
+        k = np.argmin(split[:, i], axis=0)             # the edge left whole
+        c, a, b = tris[i, k], tris[i, (k + 1) % 3], tris[i, (k + 2) % 3]
+        mab, mbc = mid[(k + 1) % 3, i], mid[(k + 2) % 3, i]
+        out.append(np.stack([mab, b, mbc], 1))
+        # quad a, mab, mbc, c: cut along the shorter diagonal
+        d1 = (verts[a] - verts[mbc]) @ metric.T
+        d2 = (verts[mab] - verts[c]) @ metric.T
+        first = np.einsum('ij,ij->i', d1, d1) <= np.einsum('ij,ij->i', d2, d2)
+        out += [np.where(first[:, None], np.stack([a, mab, mbc], 1),
+                         np.stack([a, mab, c], 1)),
+                np.where(first[:, None], np.stack([a, mbc, c], 1),
+                         np.stack([mab, mbc, c], 1))]
+    return np.concatenate(out)
+
+
+def refine_triangles(verts, tris, edge_len, metric=None,
+                     max_verts=_REFINE_MAX_VERTS):
+    """Cut a triangle mesh into smaller triangles until no edge is longer than
+    ``edge_len`` (measured after ``metric``, the 3x3 part of the object's
+    world matrix; None = as given). Shape-preserving: new vertices lie on the
+    old edges, and the result is conforming (every cut edge is cut in all
+    triangles that share it), so a scalar sampled at the vertices is
+    continuous across the whole surface.
+
+    Longest-edge bisection (Rivara): in every step each triangle that still
+    has a too long edge gets its longest edge halved, and a neighbour that
+    shares a halved edge has its own longest edge halved too. Long thin
+    triangles are therefore shortened along their long side first and the
+    triangles end up about ``edge_len`` large in all directions, with few
+    thin slivers. If the result would exceed ``max_verts`` vertices,
+    ``edge_len`` is raised to stay inside that budget.
+
+    Returns ``(verts (V, 3), tris (T, 3), info)``; ``info['edge_len']`` is the
+    length actually used and ``info['capped']`` tells if it had to be raised."""
+    v = np.array(verts, dtype=np.float64).reshape(-1, 3)
+    t = np.array(tris, dtype=np.int64).reshape(-1, 3)
+    metric = (np.eye(3) if metric is None
+              else np.asarray(metric, dtype=np.float64)[:3, :3])
+    h = float(edge_len)
+    info = {"edge_len": h, "capped": False}
+    if len(t) == 0 or h <= 0.0:
+        return v, t, info
+
+    vw = v @ metric.T
+    area = 0.5 * np.linalg.norm(np.cross(vw[t[:, 1]] - vw[t[:, 0]],
+                                         vw[t[:, 2]] - vw[t[:, 0]]),
+                                axis=1).sum()
+    # The refined surface holds about A / (_AREA_PER_VERTEX h^2) vertices;
+    # raise h until that fits the budget.
+    h_budget = np.sqrt(area / (_AREA_PER_VERTEX * max(max_verts - len(v), 1)))
+    if h < h_budget:
+        h, info["edge_len"], info["capped"] = h_budget, h_budget, True
+
+    # Triangles without a too long edge are final (their edges are never cut
+    # again), so only the others are looked at in every step.
+    final, work = [], t
+    for _ in range(80):
+        nv, nt = len(v), len(work)
+        if nt == 0:
+            break
+        e = np.stack([work[:, [0, 1]], work[:, [1, 2]], work[:, [2, 0]]])
+        key = (e.min(axis=2) * nv + e.max(axis=2)).ravel()
+        ukey, inv = np.unique(key, return_inverse=True)
+        inv3 = inv.ravel().reshape(3, nt)
+        a, b = ukey // nv, ukey % nv
+        d = (v[a] - v[b]) @ metric.T
+        len2 = np.einsum('ij,ij->i', d, d)
+        len2_tri = len2[inv3]                                          # (3, T)
+        cols = np.arange(nt)
+        longest = np.argmax(len2_tri, axis=0)
+        too_long = len2_tri[longest, cols] > h * h
+        final.append(work[~too_long])
+        if not too_long.any():
+            work = work[:0]
+            break
+        work, inv3 = work[too_long], inv3[:, too_long]
+        # Halve the longest edge of every triangle that has a too long edge;
+        # a neighbour that shares such an edge splits it as well (an edge
+        # above h belongs only to triangles that are being split).
+        cut = np.zeros(len(ukey), dtype=bool)
+        cut[inv3[longest[too_long], np.arange(len(work))]] = True
+        new_id = np.full(len(ukey), -1, dtype=np.int64)
+        new_id[cut] = nv + np.arange(int(cut.sum()))
+        v = np.concatenate([v, 0.5 * (v[a[cut]] + v[b[cut]])])
+        work = _split_triangles(work, new_id[inv3], v, metric)
+    final.append(work)
+    return v, np.concatenate(final), info
+
+
+def _mesh_triangles(mesh):
+    """``(verts (V, 3) float64, tris (T, 3) int64)`` of a Blender mesh, its
+    polygons triangulated the way Blender displays them."""
+    co = np.empty(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get('co', co)
+    mesh.calc_loop_triangles()
+    tri = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get('vertices', tri)
+    return co.reshape(-1, 3), tri.reshape(-1, 3).astype(np.int64)
+
+
+def refined_geometry(part_obj, target_edge_len):
+    """Triangle geometry of ``part_obj``'s mesh refined to ``target_edge_len``
+    (world units), as ``(verts, tris)`` in the object's local space. Compute it
+    once and hand it to every ``duplicate_result_object`` call of one solve:
+    all result objects share the same geometry."""
+    if not _HAS_BPY:
+        raise RuntimeError("refined_geometry requires Blender")
+    verts, tris = _mesh_triangles(part_obj.data)
+    v, t, info = refine_triangles(
+        verts, tris, target_edge_len,
+        metric=np.array(part_obj.matrix_world, dtype=np.float64))
+    if info["capped"]:
+        print(f"[VoxelSim FEA] result preview: target edge length "
+              f"{target_edge_len:.4g} would exceed {_REFINE_MAX_VERTS:,} "
+              f"vertices; using {info['edge_len']:.4g} instead.")
+    return v, t
+
+
+def _mesh_from_arrays(name, verts, tris):
+    """New mesh datablock from numpy arrays (``from_pydata`` takes several
+    seconds per million triangles, the attribute arrays well under one)."""
+    me = bpy.data.meshes.new(name)
+    nv, nt = len(verts), len(tris)
     try:
-        bm = bmesh.new()
-        bm.from_mesh(mesh)
-        capped = False
-        for _ in range(_SUBDIV_MAX_PASSES):
-            long_edges = [e for e in bm.edges
-                         if e.calc_length() > target_edge_len * 1.1]
-            if not long_edges:
-                break
-            longest = max(e.calc_length() for e in long_edges)
-            cuts = max(1, int(np.ceil(longest / target_edge_len)) - 1)
-            # Cap `cuts` itself, not just skip the pass: with
-            # use_grid_fill=True, subdividing every edge of a quad by `cuts`
-            # fills its interior with a (cuts+1) x (cuts+1) grid -- roughly
-            # cuts**2 new vertices per face, not cuts -- so the budget is
-            # computed as sqrt(available / face count) to match that
-            # quadratic scale rather than risk a huge allocation.
-            budget = max(1, _SUBDIV_MAX_VERTS - len(bm.verts))
-            max_cuts_affordable = max(1, int(np.sqrt(budget / max(1, len(bm.faces)))))
-            if cuts > max_cuts_affordable:
-                cuts = max_cuts_affordable
-                capped = True
-            bmesh.ops.subdivide_edges(
-                bm, edges=long_edges, cuts=cuts,
-                use_grid_fill=True, use_single_edge=True)
-            if len(bm.verts) >= _SUBDIV_MAX_VERTS:
-                capped = True
-                break
-        if capped:
-            print(f"[VoxelSim FEA] result-preview subdivision hit its "
-                 f"{_SUBDIV_MAX_VERTS}-vertex cap before reaching the full "
-                 f"voxel resolution (target edge length "
-                 f"{target_edge_len:.6g}) -- surface preview is coarser "
-                 f"than the voxel grid for this part/resolution combo.")
-        bm.to_mesh(mesh)
-        bm.free()
-        mesh.update()
-    except Exception as exc:  # noqa: BLE001
-        print(f"[VoxelSim FEA] surface subdivision for result preview skipped: {exc}")
+        me.vertices.add(nv)
+        me.vertices.foreach_set('co', np.asarray(verts, dtype=np.float32).ravel())
+        me.loops.add(nt * 3)
+        me.loops.foreach_set('vertex_index', np.asarray(tris, dtype=np.int32).ravel())
+        me.polygons.add(nt)
+        me.polygons.foreach_set('loop_start', np.arange(nt, dtype=np.int32) * 3)
+        me.update(calc_edges=True)
+    except Exception:  # noqa: BLE001 - an API difference: use the generic route
+        me = bpy.data.meshes.new(name)
+        me.from_pydata(np.asarray(verts), [], np.asarray(tris))
+        me.update()
+    return me
 
 
 def duplicate_result_object(part_obj, name, collection=None, vsize=None,
-                            subdiv_factor=None):
-    """Create (or refresh) a standalone copy of part_obj's mesh to use as a
-    dedicated result object.
+                            subdiv_factor=None, geometry=None):
+    """Create or refresh a standalone copy of ``part_obj``'s mesh to hold one result.
 
-    A dedicated copy -- never the user's own part -- is what makes the
-    overlay material reliable: if part_obj already has 2+ material slots and
-    some faces use slot 1+ (not slot 0), only ever replacing slot 0 (the old
-    v1.x approach, coloring the part in place) left those faces showing the
-    user's own material instead of ours -- a real, plausible cause of "the
-    result overlay didn't show up". Here every inherited material slot is
-    cleared and every face's material_index reset to 0, so slot 0 (which
-    _bake_vertex_colors will fill with our Attribute->Emission material) is
-    the only slot that can possibly be visible.
+    A dedicated copy (never the user's part) without material slots guarantees
+    that the overlay material in slot 0 is the only one that can show.
 
-    vsize : pass the solve's voxel size to also subdivide the copy down to
-    roughly ``vsize * subdiv_factor`` (see ``_ensure_surface_resolution``).
-    Leave None to skip subdivision (e.g. Pixel-mode stress/safety objects,
-    which get their resolution from voxel-grid bisecting inside
-    apply_stress_colors instead).
-    subdiv_factor : overrides _SURFACE_SUBDIV_FACTOR -- pass
-    _CONTOUR_SUBDIV_FACTOR for a Contour-shaded object (see that constant's
-    docstring). None uses the default (displacement's usual resolution).
-    """
+    vsize : the solve's voxel size; if given, the copy is refined to roughly
+    ``vsize * subdiv_factor`` (see ``refine_triangles``). None skips
+    refinement (Pixel-mode stress/safety objects get their resolution from
+    voxel-grid bisecting in ``apply_stress_colors``).
+    subdiv_factor : overrides ``_SURFACE_SUBDIV_FACTOR``; pass
+    ``_CONTOUR_SUBDIV_FACTOR`` for Contour-shaded objects.
+    geometry : ``refined_geometry`` result to reuse instead of refining again
+    (only with ``vsize``)."""
     if not _HAS_BPY:
         raise RuntimeError("duplicate_result_object requires Blender")
-    mesh_copy = part_obj.data.copy()
-    mesh_copy.materials.clear()
-    if len(mesh_copy.polygons):
-        idx = np.zeros(len(mesh_copy.polygons), dtype=np.int32)
-        mesh_copy.polygons.foreach_set('material_index', idx)
-    _triangulate_ngons(mesh_copy)
     if vsize:
-        factor = subdiv_factor if subdiv_factor is not None else _SURFACE_SUBDIV_FACTOR
-        _ensure_surface_resolution(mesh_copy, float(vsize) * factor)
+        if geometry is None:
+            factor = (subdiv_factor if subdiv_factor is not None
+                      else _SURFACE_SUBDIV_FACTOR)
+            geometry = refined_geometry(part_obj, float(vsize) * factor)
+        mesh_copy = _mesh_from_arrays(part_obj.data.name + "_result", *geometry)
+    else:
+        mesh_copy = part_obj.data.copy()
+        mesh_copy.materials.clear()
+        if len(mesh_copy.polygons):
+            idx = np.zeros(len(mesh_copy.polygons), dtype=np.int32)
+            mesh_copy.polygons.foreach_set('material_index', idx)
+        _triangulate_ngons(mesh_copy)
 
     obj = bpy.data.objects.get(name)
     if obj is None:
@@ -755,25 +745,19 @@ def _apply_contour_colors(obj, field3d, origin, vsize, vmax, vmin,
 
 def apply_stress_colors(obj, field3d, origin, vsize, vmax, vmin=0.0,
                         active3d=None, bands=None):
-    """Bake a scalar field (von Mises stress, displacement magnitude, or a
-    safety-factor field) onto obj -- nothing is re-meshed or approximated.
-    ``obj`` is normally a dedicated result object from
-    ``duplicate_result_object``, not the user's own part.
+    """Bake a scalar field (von Mises stress, displacement magnitude or safety
+    factor) onto ``obj``, normally a result object from
+    ``duplicate_result_object``.
 
-    bands : an int selects "Contour" shading (properties.color_mode ==
-    'BANDED') -- see _apply_contour_colors. None/<=1 (the default) is
-    "Pixel" shading, selected by active3d instead:
+    bands : an int > 1 selects "Contour" shading (``_apply_contour_colors``).
+    Otherwise "Pixel" shading, selected by ``active3d``:
 
-    - active3d given (stress, safety): the mesh is first cut exactly along
-      every voxel-grid plane it crosses (_bisect_to_voxel_grid) so every
-      face lies within one voxel cell, then given flat per-face coloring,
-      one nearest-cell sample per face (field_face_colors). Also
-      extrapolates the field a few voxels past the true material boundary
-      first (see extrapolate_field_into_margin).
-    - active3d=None (displacement): smooth per-vertex trilinear coloring
-      (field_vertex_colors) -- a node-centered field with no real jumps to
-      preserve.
-    """
+    - given (stress, safety): the mesh is first cut along every voxel-grid plane
+      (``_bisect_to_voxel_grid``) so each face lies within one voxel, then
+      colored flat per face from its nearest cell (``field_face_colors``), with
+      the field extrapolated slightly past the material boundary.
+    - None (displacement): smooth per-vertex trilinear colors
+      (``field_vertex_colors``)."""
     if not _HAS_BPY:
         return
     me = obj.data
@@ -833,21 +817,13 @@ def _bbox_overlap_fraction(verts, field_min, field_max):
 
 
 def _pick_sample_space(obj, verts_local, verts_world, field3d, origin, vsize):
-    """Decide whether ``verts_local`` (raw mesh.vertices 'co', object-local)
-    or ``verts_world`` (the same points transformed by obj.matrix_world) are
-    the ones that actually line up with field3d's own world-space domain,
-    and return whichever one does.
+    """Return whichever of ``verts_local`` / ``verts_world`` lines up with
+    ``field3d``'s world-space domain.
 
-    field3d/origin are always world-space (see voxelize.Grid), so
-    verts_world is the correct choice whenever obj.matrix_world is a
-    faithful copy of the solved part's transform (see
-    duplicate_result_object). Checking which candidate's bounding box
-    actually overlaps the field's own box guards against a stale/mismatched
-    matrix_world or a part-side modifier that changes the evaluated shape
-    used for voxelization but not the raw data copied here -- self-
-    corrects to whichever coordinates are meaningful, and warns loudly if
-    neither overlaps well rather than silently baking wrong colors.
-    """
+    World space is correct whenever ``obj.matrix_world`` matches the solved
+    part's transform. Comparing bounding-box overlap with the field's box also
+    covers a stale matrix or a modifier that changed the evaluated shape; a
+    warning is printed if neither candidate overlaps well."""
     dims = np.asarray(field3d.shape, dtype=float)
     field_min = np.asarray(origin, dtype=float)
     field_max = field_min + dims * float(vsize)
@@ -904,27 +880,20 @@ def _pick_bisect_matrix(obj, field3d, origin, vsize):
 
 def _bisect_to_voxel_grid(obj, origin, vsize, dims, matrix,
                           max_faces=_SUBDIV_MAX_VERTS):
-    """Cut obj's mesh (in place) along every voxel-grid plane (axis-aligned,
-    in the space ``matrix`` maps TO -- see _pick_bisect_matrix) that crosses
-    its own bounding box, on all three axes, so that afterwards every
-    resulting face lies ENTIRELY within one voxel cell.
+    """Cut ``obj``'s mesh in place along every axis-aligned voxel-grid plane that
+    crosses its bounding box, so each resulting face lies entirely within one
+    voxel cell.
 
-    This is what makes field_face_colors / _bake_face_colors's flat
-    per-face coloring exact and independent of the source mesh's own
-    triangulation: a face confined to a single cell can only ever need one
-    correct color (that cell's own value), so visible facet boundaries are
-    dictated purely by the voxel grid, not by generic edge-length
-    subdivision (which could leave a single face straddling a cell boundary
-    or a sliver triangle sitting on an unrelated diagonal seam).
+    This makes flat per-face coloring exact and independent of the source
+    triangulation: a face confined to one cell needs only that cell's value.
 
-    matrix : obj.matrix_world to bisect in world space, or None to bisect
-    directly in the mesh's own local coordinates (see _pick_bisect_matrix);
-    origin/vsize/dims must already be expressed in that same space.
+    matrix : ``obj.matrix_world`` to cut in world space, or None to cut in the
+    mesh's local coordinates (see ``_pick_bisect_matrix``); ``origin``/``vsize``/
+    ``dims`` must be in the same space.
 
-    Non-fatal and face-count-capped like _ensure_surface_resolution: any
-    bmesh hiccup, or hitting max_faces before every plane is cut, just
-    leaves the mesh partially sliced (reported, never silent).
-    """
+    Non-fatal and capped at ``max_faces``: on
+    any error or when the cap is hit the mesh stays partially sliced, and a
+    message is printed."""
     if not _HAS_BPY:
         return
     me = obj.data
@@ -997,12 +966,10 @@ def clear_result_colors(obj):
 
 
 # ---------------------------------------------------------------------------
-# Voxel-cloud bake: every active element as its own real, independently-
-# colored cube, for a cross-section view. Deliberately real Python-built cube
-# geometry (verts + faces, colored exactly like the surface) rather than
-# Geometry-Nodes instancing, since instancing + color attributes through
-# Realize Instances is a known-fragile combination. Geometry Nodes' only job
-# here is the clip itself, driven by a movable Empty.
+# Voxel cloud: every active element as its own colored cube, for the
+# cross-section view. Plain Python-built cube geometry rather than Geometry
+# Nodes instancing; Geometry Nodes only does the clip, driven by a movable
+# Empty.
 # ---------------------------------------------------------------------------
 
 _CLIP_GROUP = "VoxelSimFEA_VoxelClip"
@@ -1207,7 +1174,7 @@ def _ensure_voxel_clip_group():
         names = {item.name for item in grp.interface.items_tree
                  if getattr(item, "item_type", None) == 'SOCKET'
                  and item.in_out == 'INPUT'}
-        if _CLIP_GROUP_REQUIRED_SOCKETS <= names:
+        if names >= _CLIP_GROUP_REQUIRED_SOCKETS:
             return grp
         try:
             bpy.data.node_groups.remove(grp)
