@@ -16,6 +16,7 @@ viewport.
 """
 
 import os
+import textwrap
 import traceback
 
 import bpy
@@ -25,6 +26,7 @@ from bpy.types import Panel
 from gpu_extras.batch import batch_for_shader
 
 from .core.backend import is_gpu_build, gpu_status, gpu_usable, gpu_device_count
+from . import properties
 from .core import materials
 from .core.extract import _jet_rgb
 
@@ -33,6 +35,24 @@ class FEA_PT_base:
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "VoxelSim FEA"
+
+
+def _wrapped_label(layout, context, text, alert=False):
+    """Blender labels do not wrap, so a long status or error message would be
+    cut off at the panel edge. Split it into lines that fit the region."""
+    try:
+        px = context.region.width - 40
+        chars = max(20, int(px / (6.5 * context.preferences.system.ui_scale)))
+    except Exception:  # noqa: BLE001 - no region (tests): one line
+        chars = 10 ** 6
+    col = layout.column(align=True)
+    col.scale_y = 0.85
+    col.alert = alert
+    lines = textwrap.wrap(text, chars) or [text]
+    if len(lines) > 30:                      # e.g. a worker traceback
+        lines = [*lines[:30], "..."]
+    for line in lines:
+        col.label(text=line)
 
 
 class FEA_PT_main(FEA_PT_base, Panel):
@@ -57,7 +77,9 @@ class FEA_PT_bc(FEA_PT_base, Panel):
         layout = self.layout
         s = context.scene.blendfea
 
-        layout.prop(s, "wireframe_helpers")
+        row = layout.row(align=True)
+        row.prop(s, "wireframe_helpers")
+        row.prop(s, "show_bc_symbols", icon='EMPTY_SINGLE_ARROW', text="Symbols")
 
         box = layout.box()
         box.label(text="Supports (bearings)", icon='CON_PIVOT')
@@ -84,12 +106,15 @@ class FEA_PT_bc(FEA_PT_base, Panel):
             op = row.operator("blendfea.remove_item", text="", icon='X')
             op.collection_name = "loads"
             op.index = i
-            # ld.force's own property name has no unit suffix (a
-            # FloatVectorProperty's overall label is thrown away by the X/Y/Z
-            # sub-widget layout anyway) -- state the unit explicitly right
-            # above the field instead of burying it in the tooltip only.
-            col.label(text="Force (Newton, N):")
-            col.prop(ld, "force", text="")
+            # Text fields that take units (see properties._force_text_prop);
+            # the value itself stays in ld.force, in newtons.
+            col.label(text="Force (N; e.g. 100 kN, 2.5 MN):")
+            col.prop(ld, "fx_text", text="X")
+            col.prop(ld, "fy_text", text="Y")
+            col.prop(ld, "fz_text", text="Z")
+        if properties.force_input_error():
+            _wrapped_label(box, context, properties.force_input_error(),
+                           alert=True)
 
 
 class FEA_PT_material(FEA_PT_base, Panel):
@@ -103,11 +128,8 @@ class FEA_PT_material(FEA_PT_base, Panel):
 
         row = layout.row(align=True)
         row.prop(s, "material_preset", text="")
-        # One confirm button for whichever material the dropdown above is
-        # currently set to (reads s.material_preset itself, see
-        # FEA_OT_apply_material_preset.execute) -- used to be one CHECKMARK
-        # button per preset (4 buttons in a row), which just meant hunting
-        # for the right one instead of picking from the dropdown.
+        # One confirm button: applies the preset the dropdown is set to (see
+        # FEA_OT_apply_material_preset.execute).
         sub = row.row(align=True)
         sub.enabled = s.material_preset != 'CUSTOM'
         sub.operator("blendfea.apply_material_preset", text="",
@@ -140,6 +162,8 @@ class FEA_PT_settings(FEA_PT_base, Panel):
 
         col = layout.column(align=True)
         col.prop(s, "resolution")
+        col.prop(s, "grid_samples")
+        col.prop(s, "partial_voxels")
 
         box = layout.box()
         header = box.row(align=True)
@@ -189,7 +213,7 @@ class FEA_PT_run(FEA_PT_base, Panel):
         if s.running:
             layout.label(text="Running - press ESC to cancel", icon='REC')
         if s.status:
-            layout.label(text=s.status)
+            _wrapped_label(layout, context, s.status)
 
         layout.prop(s, "inputs_visible",
                    icon='HIDE_OFF' if s.inputs_visible else 'HIDE_ON')

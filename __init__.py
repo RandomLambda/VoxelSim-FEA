@@ -2,18 +2,19 @@
 """
 VoxelSim FEA - Linear FEA (real material values) for solid mesh parts.
 
-Voxelize a part, solve one linear-elastic load case with a matrix-free
-conjugate-gradient FEA solver, and color the part's own surface -- plus an
-optional 3D cross-section cloud -- by real von Mises stress or safety factor
-(yield / stress), using one of four built-in isotropic material presets
-(steel, aluminum, ABS, PP) or custom values (E / yield entered in MPa).
+Voxelize a part, solve one linear-elastic load case with a matrix-free,
+multigrid-preconditioned conjugate-gradient solver, and view von Mises
+stress, displacement and safety factor (yield / stress) on the part's
+surface or in a 3D cross-section. Four built-in isotropic material presets
+(steel, aluminum, ABS, PP) or custom values (E in GPa, yield in MPa).
 """
 
 from . import properties
 from . import operators
 from . import ui
+from . import viewport_draw
 
-_MODULES = (properties, operators, ui)
+_MODULES = (properties, operators, ui, viewport_draw)
 
 
 def register():

@@ -17,7 +17,7 @@ from bpy.props import (
 )
 from bpy.types import PropertyGroup
 
-from .core import backend
+from .core import backend, units
 
 
 def _compute_mode_items(self, context):
@@ -42,8 +42,8 @@ def _compute_mode_items(self, context):
     if backend.is_gpu_build():
         items.append((
             'GPU', "GPU (single device)",
-            "Always the graphics card via Cu-Py; falls back to CPU "
-            "automatically if Cu-Py/CUDA is not usable"))
+            "Always the graphics card via CuPy; falls back to CPU "
+            "automatically if CuPy/CUDA is not usable"))
         items.append((
             'MULTI_GPU', "Multi-GPU (all devices)",
             "Split the solve's matrix-vector product across every visible "
@@ -108,13 +108,9 @@ def _on_color_mode_update(self, context):
 
 
 def _on_wireframe_helpers_update(self, context):
-    # Only the OFF transition acts: turning it ON just changes what happens
-    # to helpers added FROM NOW ON (see _ListAdd.execute) -- existing solid
-    # helpers are left alone, matching "wenn nicht, weiterhin als was es
-    # war" (no forced re-wireframing on the ON edge). Turning it OFF forces
-    # every already-wireframed helper back to solid immediately, so the
-    # checkbox always reflects what's on screen rather than only affecting
-    # objects added after the toggle.
+    # Only the OFF transition acts: turning it ON affects helpers added from now
+    # on (see _ListAdd.execute). Turning it OFF resets every already-wireframed
+    # helper to solid immediately, so the checkbox matches what is on screen.
     if self.wireframe_helpers:
         return
     from . import operators
@@ -146,6 +142,41 @@ class FEA_Bearing(PropertyGroup):
         description="Prevent movement along Z at this support")
 
 
+# Why the last force entry could not be read; the Loads panel shows it until
+# the next entry parses. UI state only, never saved.
+_force_input_error = [""]
+
+
+def force_input_error():
+    return _force_input_error[0]
+
+
+def _force_text_prop(axis, label):
+    """Text field for one component of ``FEA_Load.force`` that takes SI
+    prefixes (``100 kN``, ``2.5 MN``) and calculations (``9.81*50``). Plain
+    numbers are newtons. It stores nothing itself: it shows and writes the
+    float vector, so scenes saved before this field existed work unchanged."""
+    def get(self):
+        return units.format_force(self.force[axis])
+
+    def set_(self, value):
+        try:
+            newtons = units.parse_force(value)
+        except ValueError as exc:
+            _force_input_error[0] = f"{exc} (value unchanged)"
+            return
+        _force_input_error[0] = ""
+        force = list(self.force)
+        force[axis] = newtons
+        self.force = force
+
+    return StringProperty(
+        name=label, get=get, set=set_,
+        description=f"Force along {label} in newtons. Type 100 kN, 2.5 MN, "
+                    f"1e5 or a calculation such as 9.81*50 (a plain number is "
+                    f"in N)")
+
+
 class FEA_Load(PropertyGroup):
     """A load: force vector applied to voxels inside this object."""
     obj: PointerProperty(
@@ -159,10 +190,13 @@ class FEA_Load(PropertyGroup):
     force: FloatVectorProperty(
         name="Force", subtype='XYZ', size=3, default=(0.0, 0.0, -100.0),
         description="Force direction and magnitude in NEWTONS (N), X/Y/Z. "
-                    "Unlike topology optimization, this is a REAL load -- "
-                    "it directly scales the reported stress and safety "
-                    "factor. Example: (0, 0, -100) is 100 N straight down",
+                    "It scales the reported stress and safety factor directly. "
+                    "Example: (0, 0, -100) is 100 N straight down",
     )
+    # The fields the panel shows: the same force, typed with units
+    fx_text: _force_text_prop(0, "X")
+    fy_text: _force_text_prop(1, "Y")
+    fz_text: _force_text_prop(2, "Z")
 
 
 class FEA_Settings(PropertyGroup):
@@ -186,6 +220,24 @@ class FEA_Settings(PropertyGroup):
                     "stress detail but much slower and more memory (cost "
                     "grows roughly with the cube). 40-64 is a good start; "
                     "raise for thin features the coarse grid might miss",
+    )
+
+    grid_samples: IntProperty(
+        name="Grid Samples", default=4, min=1, max=8,
+        description="Solve on this many slightly shifted voxel grids and "
+                    "report the median with its range. Which voxels count as "
+                    "material depends on where the grid falls on the part; "
+                    "with few voxels across a wall one grid alone can be off "
+                    "by tens of percent. 1 = single grid (fastest)",
+    )
+
+    partial_voxels: BoolProperty(
+        name="Partial Voxels", default=False,
+        description="Weight each voxel's stiffness by the fraction of it "
+                    "that lies inside the part, instead of a plain "
+                    "inside/outside test. More accurate displacements on "
+                    "coarse grids, in particular with Grid Samples = 1; "
+                    "costs extra voxelization time",
     )
 
     # --- Compute backend ---
@@ -215,11 +267,8 @@ class FEA_Settings(PropertyGroup):
                     "info to the console (Window > Toggle System Console)",
     )
 
-    # --- Material. Units are deliberately DIFFERENT for the two fields,
-    # matching how datasheets are normally quoted: stiffness in GPa (fewer
-    # trailing zeros -- 210 instead of 210000000000), strength in MPa (300
-    # instead of 300000000). Converted to Pa once, at the solve boundary --
-    # see operators.py's _build_job / _run_inprocess_solve. ---
+    # --- Material. Units differ on purpose, as on datasheets: stiffness in GPa,
+    # strength in MPa. Converted to Pa once, in operators.py's _build_job. ---
     material_preset: EnumProperty(
         name="Material", default='STEEL',
         items=[
@@ -235,10 +284,8 @@ class FEA_Settings(PropertyGroup):
     )
     youngs_modulus: FloatProperty(
         name="E", default=210.0, min=0.0001, soft_max=1000.0, precision=3,
-        description="Young's modulus in GIGAPASCALS (GPa). Unlike topology "
-                    "optimization, this is the REAL material stiffness -- it "
-                    "directly sets the absolute displacement and stress "
-                    "scale, not just a relative shape driver. "
+        description="Young's modulus in GIGAPASCALS (GPa). It sets the absolute "
+                    "displacement and stress scale. "
                     "1 GPa = 1000 MPa = 1e9 Pa",
     )
     poisson: FloatProperty(
@@ -341,6 +388,14 @@ class FEA_Settings(PropertyGroup):
                     "display they already had. Turning this off also forces "
                     "every already-wireframed helper back to solid "
                     "immediately",
+    )
+    show_bc_symbols: BoolProperty(
+        name="Show Force/Support Symbols", default=True,
+        description="Draw a directional arrow at every load object (pointing "
+                    "along its force vector) and a fixed-support hatch mark "
+                    "at every support object (one hatch patch per locked "
+                    "X/Y/Z axis), directly in the 3D viewport. Purely a "
+                    "visual aid -- turn off if you find it cluttered",
     )
 
     # --- Runtime state (not user-facing) ---

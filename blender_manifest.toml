@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "blendfea"
-version = "2.5.6"
+version = "2.6.6"
 name = "VoxelSim FEA - Linear FEA"
 tagline = "Real linear-elastic FEA with steel/aluminum/plastic presets"
 maintainer = "Philip Gruenenfelder"
@@ -18,15 +18,13 @@ copyright = ["2026 Philip Gruenenfelder"]
 # specific; a matching wheel exists for every one of these five.
 platforms = ["windows-x64", "windows-arm64", "macos-x64", "macos-arm64", "linux-x64"]
 
-# Numpy-first core; numpy ships with Blender. For the heavy-mesh inside/outside
-# test (voxelization) we bundle trimesh + rtree as wheels (below) so the fast
-# path is always available -- never gated behind whatever the user happens to
-# have pip-installed. Pure numpy remains the built-in fallback (used for small
-# meshes and on any platform without a matching wheel). No CuPy/GPU code here;
-# see the GPU edition on GitHub for that (built by build_extension.py).
-#
-# threadpoolctl (pure-python, one wheel for every platform) lets the solver
-# size numpy's BLAS thread pool at runtime -- see core/compute_plan.py.
+# The core is numpy-only (numpy ships with Blender). trimesh + rtree are
+# bundled as wheels for the inside/outside test on dense support/load meshes;
+# pure numpy is the fallback for small meshes and for any platform without a
+# matching wheel. threadpoolctl (pure Python, one wheel for every platform)
+# lets the solver size numpy's BLAS thread pool at runtime, see
+# core/compute_plan.py. No CuPy/GPU code here; see the GPU edition on GitHub
+# (built by build_extension.py).
 wheels = [
     "./wheels/trimesh-4.12.2-py3-none-any.whl",
     "./wheels/rtree-1.4.1-py3-none-win_amd64.whl",
